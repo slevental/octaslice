@@ -103,10 +103,11 @@ html, body {
 }
 
 .brand-title {
-  font-family: var(--font-display);
-  font-weight: 500;
-  font-size: 16px;
-  letter-spacing: -0.01em;
+  font-family: var(--font-pixel);
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--ink);
 }
 
@@ -303,28 +304,103 @@ button.btn-sm {
 .elektron-rule .r-mid { width: 22%; }
 .elektron-rule .r-short { width: 10%; }
 
-/* Inputs & Selects */
+/* Custom Elektron Inputs, Selects & Pixel Checkboxes */
 input[type="text"],
 input[type="number"],
 select {
   background: var(--deep);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-hi);
   color: var(--ink);
   padding: 5px 8px;
   font-family: var(--font-sans);
   font-size: 12px;
   outline: none;
+  transition: border-color 0.08s steps(2, end), background-color 0.08s steps(2, end);
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  -moz-appearance: textfield;
 }
 
 input[type="text"]:focus,
 input[type="number"]:focus,
 select:focus {
   border-color: var(--ink);
+  background-color: var(--black);
 }
 
 select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  font-family: var(--font-pixel);
+  font-size: 9.5px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
   background-color: var(--surface);
+  padding: 5px 24px 5px 8px;
   cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='5' viewBox='0 0 9 5' shape-rendering='crispEdges'%3E%3Crect x='0' y='0' width='9' height='1' fill='%23eeeef2'/%3E%3Crect x='1' y='1' width='7' height='1' fill='%23eeeef2'/%3E%3Crect x='2' y='2' width='5' height='1' fill='%23eeeef2'/%3E%3Crect x='3' y='3' width='3' height='1' fill='%23eeeef2'/%3E%3Crect x='4' y='4' width='1' height='1' fill='%23eeeef2'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 9px 5px;
+}
+
+select::picker-icon {
+  display: none;
+}
+
+select:hover {
+  border-color: var(--ink);
+  background-color: var(--surface-2);
+}
+
+select option {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  text-transform: none;
+}
+
+/* Custom Zero-Radius Pixel Checkbox (Replaces native OS rounded checkbox) */
+input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  margin: 0;
+  background: var(--black);
+  border: 1px solid var(--border-hi);
+  cursor: pointer;
+  position: relative;
+  display: inline-grid;
+  place-content: center;
+  transition: background-color 0.08s steps(2, end), border-color 0.08s steps(2, end);
+}
+
+input[type="checkbox"]:hover {
+  border-color: var(--ink);
+}
+
+input[type="checkbox"]:checked {
+  background: var(--ink);
+  border-color: var(--ink);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10' shape-rendering='crispEdges'%3E%3Crect x='1' y='5' width='2' height='2' fill='%23151515'/%3E%3Crect x='3' y='7' width='2' height='2' fill='%23151515'/%3E%3Crect x='5' y='5' width='2' height='2' fill='%23151515'/%3E%3Crect x='7' y='3' width='2' height='2' fill='%23151515'/%3E%3Crect x='8' y='1' width='1' height='2' fill='%23151515'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 10px 10px;
+}
+
+input[type="checkbox"]:focus-visible {
+  outline: 1px solid var(--white);
+  outline-offset: 2px;
 }
 
 /* === MAIN WORKSPACE GRID === */
@@ -400,11 +476,12 @@ select {
 }
 
 .section-heading {
-  font-family: var(--font-display);
-  font-size: 13.5px;
-  font-weight: 500;
+  font-family: var(--font-pixel);
+  font-size: 10.5px;
+  font-weight: 400;
   color: var(--ink);
-  letter-spacing: -0.01em;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .pixel-count {
@@ -536,9 +613,11 @@ select {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-family: var(--font-display);
-  font-size: 13px;
-  font-weight: 500;
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   color: var(--ink);
 }
 
@@ -547,13 +626,15 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
+  font-family: var(--font-pixel);
+  font-size: 9px;
+  text-transform: uppercase;
   color: var(--muted);
 }
 
 .setting-row select {
-  width: 170px;
-  font-size: 11.5px;
+  width: 174px;
+  font-size: 9px;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -561,16 +642,13 @@ select {
 .checkbox-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
+  gap: 9px;
+  font-size: 11.5px;
   color: var(--muted);
   cursor: pointer;
 }
-
-.checkbox-row input[type="checkbox"] {
-  accent-color: var(--ink);
-  width: 13px;
-  height: 13px;
+.checkbox-row:hover {
+  color: var(--ink);
 }
 
 /* === MAIN EDITOR PANE === */
@@ -712,9 +790,11 @@ select {
 .elektron-slider {
   -webkit-appearance: none;
   appearance: none;
-  width: 92px;
-  height: 2px;
-  background: var(--border-hi);
+  width: 96px;
+  height: 10px;
+  background:
+    linear-gradient(var(--border-hi), var(--border-hi)) center / 100% 2px no-repeat,
+    repeating-linear-gradient(90deg, var(--border-hi) 0 1px, transparent 1px 10px) center / 100% 6px no-repeat;
   outline: none;
   cursor: pointer;
 }
@@ -722,17 +802,17 @@ select {
 .elektron-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 8px;
+  width: 10px;
   height: 14px;
-  background: var(--ink);
+  background: linear-gradient(90deg, var(--ink) 0 4px, var(--black) 4px 6px, var(--ink) 6px 10px);
   border: 1px solid var(--black);
   cursor: pointer;
 }
 
 .elektron-slider::-moz-range-thumb {
-  width: 8px;
+  width: 10px;
   height: 14px;
-  background: var(--ink);
+  background: linear-gradient(90deg, var(--ink) 0 4px, var(--black) 4px 6px, var(--ink) 6px 10px);
   border: 1px solid var(--black);
   border-radius: 0;
   cursor: pointer;
@@ -754,8 +834,10 @@ select {
 }
 
 .field-label {
-  font-family: var(--font-sans);
-  font-size: 11.5px;
+  font-family: var(--font-pixel);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   color: var(--muted);
 }
 
@@ -1004,9 +1086,11 @@ button.slice-pad.playing-loop:hover:not(:disabled) {
 }
 
 .pad-label {
-  font-family: var(--font-sans);
-  font-size: 12.5px;
-  font-weight: 500;
+  font-family: var(--font-pixel);
+  font-size: 10.5px;
+  font-weight: 400;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
   color: var(--ink);
   white-space: nowrap;
   overflow: hidden;
@@ -1064,9 +1148,11 @@ button.slice-pad.playing-loop:hover:not(:disabled) {
 
 .insp-label-input {
   flex: 1;
-  font-family: var(--font-display) !important;
-  font-size: 14px !important;
-  font-weight: 500;
+  font-family: var(--font-pixel) !important;
+  font-size: 12px !important;
+  font-weight: 400;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   background: var(--surface) !important;
 }
 
@@ -1150,10 +1236,11 @@ button.slice-pad.playing-loop:hover:not(:disabled) {
 }
 
 .nudge-label {
-  font-family: var(--font-sans);
-  font-size: 11.5px;
+  font-family: var(--font-pixel);
+  font-size: 9px;
+  text-transform: uppercase;
   color: var(--muted);
-  min-width: 58px;
+  min-width: 64px;
 }
 
 .nudge-btns {
