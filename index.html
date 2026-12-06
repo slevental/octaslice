@@ -15,20 +15,32 @@
     <!-- TOP BAR — Authentic elektron.se architectural header -->
     <header class="topbar">
       <div class="brand">
-        <!-- Custom pixel-dithered geometric mark inspired by Elektron's icon language -->
-        <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" shape-rendering="crispEdges" aria-hidden="true">
-          <!-- subtle pixel dither halo -->
-          <rect x="2" y="18" width="2" height="2" fill="#444444"/>
-          <rect x="6" y="18" width="2" height="2" fill="#444444"/>
-          <rect x="4" y="20" width="2" height="2" fill="#444444"/>
-          <rect x="18" y="2" width="2" height="2" fill="#444444"/>
-          <rect x="20" y="4" width="2" height="2" fill="#444444"/>
-          <!-- sharp geometric frame + inner diagonal step -->
-          <path d="M3 3H21V21H3V3ZM5 5V19H19V5H5Z" fill="#EEEEF2"/>
-          <rect x="8" y="8" width="8" height="2" fill="#EEEEF2"/>
-          <rect x="12" y="10" width="2" height="2" fill="#EEEEF2"/>
-          <rect x="10" y="12" width="2" height="2" fill="#EEEEF2"/>
-          <rect x="8" y="14" width="8" height="2" fill="#EEEEF2"/>
+        <!-- Original OctaSlice pixel mark: stepped octagonal ring cleanly sliced at 45° with offset half + dither halo -->
+        <svg class="brand-mark" width="26" height="26" viewBox="0 0 26 26" fill="none" shape-rendering="crispEdges" aria-hidden="true">
+          <!-- subtle pixel dither shadow -->
+          <rect x="2" y="20" width="2" height="2" fill="#3a3a3d"/>
+          <rect x="6" y="22" width="2" height="2" fill="#3a3a3d"/>
+          <rect x="20" y="2" width="2" height="2" fill="#3a3a3d"/>
+          <rect x="22" y="6" width="2" height="2" fill="#3a3a3d"/>
+          <!-- upper-left sliced half of stepped pixel ring -->
+          <rect x="6" y="3" width="8" height="2" fill="#EEEEF2"/>
+          <rect x="4" y="5" width="4" height="2" fill="#EEEEF2"/>
+          <rect x="3" y="7" width="2" height="9" fill="#EEEEF2"/>
+          <rect x="5" y="14" width="2" height="2" fill="#EEEEF2"/>
+          <!-- lower-right sliced half (offset +2px like a chopped audio slice!) -->
+          <rect x="19" y="9" width="2" height="2" fill="#EEEEF2"/>
+          <rect x="21" y="10" width="2" height="9" fill="#EEEEF2"/>
+          <rect x="18" y="19" width="4" height="2" fill="#EEEEF2"/>
+          <rect x="12" y="21" width="8" height="2" fill="#EEEEF2"/>
+          <!-- razor-sharp stepped diagonal slice cut ticks -->
+          <rect x="16" y="5" width="2" height="2" fill="#8A8A8E"/>
+          <rect x="14" y="7" width="2" height="2" fill="#EEEEF2"/>
+          <rect x="12" y="9" width="2" height="2" fill="#8A8A8E"/>
+          <rect x="10" y="11" width="2" height="2" fill="#EEEEF2"/>
+          <rect x="8" y="13" width="2" height="2" fill="#8A8A8E"/>
+          <rect x="6" y="17" width="2" height="2" fill="#8A8A8E"/>
+          <!-- inner loop spark pixel -->
+          <rect x="12" y="12" width="2" height="2" fill="#FFFFFF"/>
         </svg>
         <div class="brand-copy">
           <span class="brand-title">OctaSlice</span>
@@ -46,7 +58,7 @@
         <button id="btnQuantLaunch" class="btn-outline btn-toggle active" title="Queue live slice switches on the next 1-Bar boundary (Octatrack QPL=16)">QUANT 1B</button>
 
         <div class="lcd-status">
-          <canvas id="pixelOledMini" class="pixel-oled-mini" width="56" height="20" aria-hidden="true"></canvas>
+          <canvas id="pixelOledMini" class="pixel-oled-mini" width="68" height="22" aria-hidden="true"></canvas>
           <span class="lcd-sep"></span>
           <span id="lcdLed" class="lcd-led"></span>
           <span id="lcdText" class="lcd-text">READY / DROP WAV</span>
@@ -64,7 +76,7 @@
       <!-- LEFT SIDEBAR: TRACK CRATE ACCUMULATOR -->
       <aside class="sidebar">
         <div id="dropzone" class="dropzone" title="Click or drop WAV / audio files">
-          <canvas id="dropOledCanvas" class="drop-oled-canvas" width="44" height="18" aria-hidden="true"></canvas>
+          <canvas id="dropOledCanvas" class="drop-oled-canvas" width="52" height="20" aria-hidden="true"></canvas>
           <div class="dropzone-title">+ DROP WAV TRACKS</div>
           <div class="dropzone-sub">Local in-browser · .wav + .ot</div>
           <input id="fileInput" type="file" accept=".wav,.aif,.aiff,.flac,.mp3,audio/*" multiple class="hidden" />
@@ -121,7 +133,7 @@
               <span class="pixel-chip">OCTATRACK DPS-1 · 832B .OT</span>
             </div>
             <div class="hero-oled-frame">
-              <canvas id="heroOledCanvas" class="hero-oled-canvas" width="176" height="46" aria-hidden="true"></canvas>
+              <canvas id="heroOledCanvas" class="hero-oled-canvas" width="200" height="52" aria-hidden="true"></canvas>
             </div>
             <h1>Pre-sliced techno tracks for live Octatrack performance.</h1>
             <p>
@@ -178,9 +190,9 @@
 
               <span class="field-label">Mode</span>
               <select id="selectStrategy" title="Auto-slicing strategy">
-                <option value="progression">Full Track 100% (Contiguous)</option>
-                <option value="dense">Dense 100% (Contiguous)</option>
-                <option value="loops">Pure Loops Only (S = L)</option>
+                <option value="progression">Full Track 100%</option>
+                <option value="dense">Dense 100%</option>
+                <option value="loops">Pure Loops (S=L)</option>
               </select>
 
               <button id="btnReanalyze" class="btn-outline btn-sm">↻ RE-SLICE</button>
@@ -299,7 +311,7 @@
 
                 <!-- LIVE DIGITAKT-STYLE 1-BIT S -> L <-> E SCHEMATIC -->
                 <div class="slice-oled-wrap">
-                  <canvas id="sliceOledCanvas" class="slice-oled-canvas" width="176" height="26" aria-hidden="true"></canvas>
+                  <canvas id="sliceOledCanvas" class="slice-oled-canvas" width="184" height="28" aria-hidden="true"></canvas>
                 </div>
 
                 <!-- START / LOOP / END READOUTS -->
