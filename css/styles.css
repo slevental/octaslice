@@ -440,46 +440,31 @@ input[type="checkbox"]:focus-visible {
 .dropzone {
   margin: 14px 14px 12px;
   padding: 16px 12px;
-  border: 1px solid var(--ink);
-  background: var(--surface);
+  border: 1px solid var(--border-hi);
+  background: var(--deep);
   text-align: center;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 6px;
-  transition: background-color 0.08s steps(2, end), color 0.08s steps(2, end);
+  transition: background-color 0.08s steps(2, end), border-color 0.08s steps(2, end);
 }
 
 .dropzone:hover,
 .dropzone.drag-over {
-  background: var(--ink);
-  color: var(--bg);
+  background-color: var(--surface);
+  background-image: radial-gradient(rgba(238, 238, 242, 0.09) 1px, transparent 1px);
+  background-size: 6px 6px;
+  border-color: var(--ink);
 }
 .dropzone:hover .dropzone-title,
-.dropzone.drag-over .drop-oled-canvas {
-  width: 78px;
-  height: 30px;
-  display: block;
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
-}
-
-.dropzone:hover .drop-oled-canvas,
-.dropzone.drag-over .drop-oled-canvas {
-  filter: invert(1);
-}
-
-.dropzone-title {
-  color: var(--bg);
+.dropzone.drag-over .dropzone-title {
+  color: var(--white);
 }
 .dropzone:hover .dropzone-sub,
 .dropzone.drag-over .dropzone-sub {
-  color: #444444;
-}
-.dropzone:hover .drop-icon rect,
-.dropzone.drag-over .drop-icon rect {
-  fill: var(--bg);
+  color: var(--ink);
 }
 
 .drop-oled-canvas {
@@ -488,11 +473,6 @@ input[type="checkbox"]:focus-visible {
   display: block;
   image-rendering: pixelated;
   image-rendering: crisp-edges;
-}
-
-.dropzone:hover .drop-oled-canvas,
-.dropzone.drag-over .drop-oled-canvas {
-  filter: invert(1);
 }
 
 .dropzone-title {
