@@ -1,0 +1,1503 @@
+/**
+ * OctaSlice Studio — Techno DSP Analyzer, Beat Grid, Structural Segmenter & Loop Finder
+ *
+ * Pipeline:
+ * 1. 3-band IIR biquad energy envelopes (Sub/Kick <150Hz, Mid 150-2800Hz, High >2800Hz)
+ *    + HiDPI 3-band waveform display pyramid
+ * 2. Autocorrelation + comb-filter BPM estimation (techno-prioritized 116-152 BPM)
+ * 3. Kick-locked beat phase & 4-bar musical phrase downbeat alignment
+ * 4. Bar-level spectral + 16-step rhythmic feature matrix & Foote checkerboard novelty curve
+ * 5. Optimal Start -> Loop -> End slice selection maximizing seam continuity & stability
+ * 6. Phase-preserving zero-crossing snap (click-free loops without tempo drift)
+ */
+(function (global) {
+  'use strict';
+
+  const OctaSlice = (global.OctaSlice = global.OctaSlice || {});
+
+  const HOP_SIZE = 512; // ~11.61ms at 44.1kHz
+
+  /**
+   * Compute 2nd-order Butterworth lowpass / highpass biquad coefficients.
+   */
+  function designBiquad(type, cutoffHz, sampleRate) {
+    const w0 = (2 * Math.PI * cutoffHz) / sampleRate;
+    const cosW = Math.cos(w0);
+    const sinW = Math.sin(w0);
+    const alpha = sinW / Math.SQRT2; // Q = 0.7071 (Butterworth)
+
+    let b0, b1, b2, a0, a1, a2;
+    if (type === 'lowpass') {
+      b0 = (1 - cosW) / 2;
+      b1 = 1 - cosW;
+      b2 = (1 - cosW) / 2;
+    } else {
+      b0 = (1 + cosW) / 2;
+      b1 = -(1 + cosW);
+      b2 = (1 + cosW) / 2;
+    }
+    a0 = 1 + alpha;
+    a1 = -2 * cosW;
+    a2 = 1 - alpha;
+
+    return {
+      b0: b0 / a0,
+      b1: b1 / a0,
+      b2: b2 / a0,
+      a1: a1 / a0,
+      a2: a2 / a0,
+    };
+  }
+
+  /**
+   * Single-pass 3-band envelope extractor + waveform overview pyramid builder.
+   */
+  function extractFeatures(mono, sampleRate, waveformBins) {
+    const totalFrames = mono.length;
+    const numHops = Math.max(1, Math.floor(totalFrames / HOP_SIZE));
+    const numBins = waveformBins || 4096;
+
+    const subEnv = new Float32Array(numHops);
+    const lowMidEnv = new Float32Array(numHops);
+    const hiMidEnv = new Float32Array(numHops);
+    const midEnv = new Float32Array(numHops);
+    const highEnv = new Float32Array(numHops);
+    const fullEnv = new Float32Array(numHops);
+
+    // Waveform pyramid for rendering
+    const wfPeak = new Float32Array(numBins);
+    const wfLow = new Float32Array(numBins);
+    const wfMid = new Float32Array(numBins);
+    const wfHigh = new Float32Array(numBins);
+    const wfCount = new Uint32Array(numBins);
+
+    // 4-band Butterworth split: Sub (<140Hz), Low-Mid (140-650Hz), Hi-Mid (650-3000Hz), High (>3000Hz)
+    const lpSub = designBiquad('lowpass', 140, sampleRate);
+    const lpMid = designBiquad('lowpass', 650, sampleRate);
+    const hpHigh = designBiquad('highpass', 3000, sampleRate);
+
+    // Biquad states (Direct Form II Transposed)
+    let lpSubZ1 = 0, lpSubZ2 = 0;
+    let lpMidZ1 = 0, lpMidZ2 = 0;
+    let hpZ1 = 0, hpZ2 = 0;
+
+    const binScale = numBins / totalFrames;
+
+    for (let h = 0; h < numHops; h++) {
+      const start = h * HOP_SIZE;
+      const end = Math.min(totalFrames, start + HOP_SIZE);
+      let sSub = 0, sLowMid = 0, sHiMid = 0, sHigh = 0, sFull = 0;
+      let peak = 0;
+
+      for (let i = start; i < end; i++) {
+        const x = mono[i];
+
+        // Sub (<140 Hz)
+        const low = lpSub.b0 * x + lpSubZ1;
+        lpSubZ1 = lpSub.b1 * x - lpSub.a1 * low + lpSubZ2;
+        lpSubZ2 = lpSub.b2 * x - lpSub.a2 * low;
+
+        // Everything below 650 Hz -> Low-Mid = sub650 - low
+        const sub650 = lpMid.b0 * x + lpMidZ1;
+        lpMidZ1 = lpMid.b1 * x - lpMid.a1 * sub650 + lpMidZ2;
+        lpMidZ2 = lpMid.b2 * x - lpMid.a2 * sub650;
+        const lowMid = sub650 - low;
+
+        // High (>3000 Hz)
+        const high = hpHigh.b0 * x + hpZ1;
+        hpZ1 = hpHigh.b1 * x - hpHigh.a1 * high + hpZ2;
+        hpZ2 = hpHigh.b2 * x - hpHigh.a2 * high;
+
+        // Hi-Mid (650-3000 Hz) residual
+        const hiMid = x - sub650 - high;
+
+        sSub += low * low;
+        sLowMid += lowMid * lowMid;
+        sHiMid += hiMid * hiMid;
+        sHigh += high * high;
+        sFull += x * x;
+
+        const ax = x < 0 ? -x : x;
+        if (ax > peak) peak = ax;
+      }
+
+      const len = end - start;
+      const rmsSub = Math.sqrt(sSub / len);
+      const rmsLowMid = Math.sqrt(sLowMid / len);
+      const rmsHiMid = Math.sqrt(sHiMid / len);
+      const rmsMid = Math.sqrt((sLowMid + sHiMid) / len);
+      const rmsHigh = Math.sqrt(sHigh / len);
+      const rmsFull = Math.sqrt(sFull / len);
+
+      subEnv[h] = rmsSub;
+      lowMidEnv[h] = rmsLowMid;
+      hiMidEnv[h] = rmsHiMid;
+      midEnv[h] = rmsMid;
+      highEnv[h] = rmsHigh;
+      fullEnv[h] = rmsFull;
+
+      const bIdx = Math.min(numBins - 1, Math.floor((start + len * 0.5) * binScale));
+      if (peak > wfPeak[bIdx]) wfPeak[bIdx] = peak;
+      wfLow[bIdx] += rmsSub;
+      wfMid[bIdx] += rmsMid;
+      wfHigh[bIdx] += rmsHigh;
+      wfCount[bIdx] += 1;
+    }
+
+    // Normalize waveform band averages
+    for (let b = 0; b < numBins; b++) {
+      const c = wfCount[b];
+      if (c > 0) {
+        wfLow[b] /= c;
+        wfMid[b] /= c;
+        wfHigh[b] /= c;
+      }
+    }
+
+    // Build onset strength curve (kick-weighted log-energy derivative)
+    const onset = new Float32Array(numHops);
+    const kickOnset = new Float32Array(numHops);
+    const eps = 1e-4;
+    for (let h = 1; h < numHops; h++) {
+      const dSub = Math.max(0, Math.log(subEnv[h] + eps) - Math.log(subEnv[h - 1] + eps));
+      const dMid = Math.max(0, Math.log(midEnv[h] + eps) - Math.log(midEnv[h - 1] + eps));
+      const dHigh = Math.max(0, Math.log(highEnv[h] + eps) - Math.log(highEnv[h - 1] + eps));
+      // Weight by instantaneous amplitude so quiet noise floor doesn't trigger false onsets
+      const ampWeight = Math.min(1, fullEnv[h] * 12);
+      const subWeight = Math.min(1, subEnv[h] * 14);
+      kickOnset[h] = dSub * subWeight;
+      onset[h] = (0.62 * dSub * subWeight + 0.26 * dMid * ampWeight + 0.12 * dHigh * ampWeight);
+    }
+
+    // Remove DC mean & normalize onset curve
+    normalizePositive(onset);
+    normalizePositive(kickOnset);
+
+    return {
+      hopSize: HOP_SIZE,
+      hopRate: sampleRate / HOP_SIZE,
+      numHops,
+      subEnv,
+      lowMidEnv,
+      hiMidEnv,
+      midEnv,
+      highEnv,
+      fullEnv,
+      onset,
+      kickOnset,
+      waveform: {
+        bins: numBins,
+        peak: wfPeak,
+        low: wfLow,
+        mid: wfMid,
+        high: wfHigh,
+      },
+    };
+  }
+
+  function normalizePositive(arr) {
+    let maxV = 1e-9;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] > maxV) maxV = arr[i];
+    }
+    const inv = 1 / maxV;
+    for (let i = 0; i < arr.length; i++) arr[i] *= inv;
+  }
+
+  /**
+   * Estimate BPM using weighted onset autocorrelation + fine comb-filter refinement.
+   * Prioritizes club techno range (116–152 BPM) while remaining accurate across 85–175 BPM.
+   */
+  function estimateBpm(features, options) {
+    const minBpm = (options && options.minBpm) || 115;
+    const maxBpm = (options && options.maxBpm) || 155;
+    const { onset, kickOnset, hopRate, numHops } = features;
+
+    // Limit autocorrelation window to max ~180s from the energetic middle of the track for speed
+    const maxWindowHops = Math.min(numHops, Math.floor(hopRate * 180));
+    const startHop = Math.max(0, Math.floor((numHops - maxWindowHops) * 0.45));
+    const endHop = Math.min(numHops, startHop + maxWindowHops);
+    const len = endHop - startHop;
+
+    // Combine kick + full onset
+    const sig = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      sig[i] = 0.65 * kickOnset[startHop + i] + 0.35 * onset[startHop + i];
+    }
+
+    const minLag = Math.max(8, Math.floor((60 * hopRate) / maxBpm));
+    const maxLag = Math.min(len >> 2, Math.ceil((60 * hopRate) / minBpm));
+
+    // Step 1: Coarse lag autocorrelation (including 2x and 4x beat harmonics!)
+    const lagScores = new Float32Array(maxLag + 2);
+    let bestLag = minLag;
+    let bestScore = -1;
+
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let ac1 = 0;
+      let ac2 = 0;
+      let ac4 = 0;
+      const lim1 = len - lag;
+      const lim2 = len - lag * 2;
+      const lim4 = len - lag * 4;
+
+      for (let i = 0; i < lim1; i++) {
+        ac1 += sig[i] * sig[i + lag];
+      }
+      ac1 /= Math.max(1, lim1);
+
+      if (lim2 > 0) {
+        for (let i = 0; i < lim2; i++) {
+          ac2 += sig[i] * sig[i + lag * 2];
+        }
+        ac2 /= lim2;
+      }
+
+      if (lim4 > 0) {
+        for (let i = 0; i < lim4; i++) {
+          ac4 += sig[i] * sig[i + lag * 4];
+        }
+        ac4 /= lim4;
+      }
+
+      const candBpm = (60 * hopRate) / lag;
+      // Mild Gaussian prior centered around 132 BPM (sigma = 24 BPM) to prevent half/double-time errors
+      const prior = 0.88 + 0.12 * Math.exp(-0.5 * Math.pow((candBpm - 132) / 24, 2));
+      const score = (ac1 + 0.55 * ac2 + 0.35 * ac4) * prior;
+      lagScores[lag] = score;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestLag = lag;
+      }
+    }
+
+    const coarseBpm = (60 * hopRate) / bestLag;
+
+    // Step 2: Fine comb-filter scan at 0.05 BPM resolution around coarseBpm (±2.5 BPM)
+    let refinedBpm = coarseBpm;
+    let bestComb = -1;
+    const scanLow = Math.max(minBpm, coarseBpm - 2.5);
+    const scanHigh = Math.min(maxBpm, coarseBpm + 2.5);
+
+    for (let bpm = scanLow; bpm <= scanHigh; bpm += 0.05) {
+      const periodHops = (60 * hopRate) / bpm;
+      const score = evaluateBeatComb(sig, periodHops);
+      if (score > bestComb) {
+        bestComb = score;
+        refinedBpm = bpm;
+      }
+    }
+
+    // Check if very close to a clean integer or 0.5 BPM (standard for DAW-produced techno)
+    const nearestHalf = Math.round(refinedBpm * 2) / 2;
+    const nearestInt = Math.round(refinedBpm);
+    if (Math.abs(refinedBpm - nearestInt) < 0.16) {
+      refinedBpm = nearestInt;
+    } else if (Math.abs(refinedBpm - nearestHalf) < 0.09) {
+      refinedBpm = nearestHalf;
+    } else {
+      refinedBpm = Math.round(refinedBpm * 10) / 10;
+    }
+
+    return {
+      bpm: refinedBpm,
+      confidence: Math.min(1, bestComb * 2.5),
+    };
+  }
+
+  /**
+   * Evaluate how strongly a periodic beat train at `periodHops` locks onto onset peaks.
+   */
+  function evaluateBeatComb(sig, periodHops) {
+    const n = sig.length;
+    const phaseSteps = 16;
+    let bestPhaseEnergy = 0;
+
+    for (let p = 0; p < phaseSteps; p++) {
+      const offset = (p / phaseSteps) * periodHops;
+      let sum = 0;
+      let count = 0;
+      for (let pos = offset; pos < n - 1; pos += periodHops) {
+        const idx = Math.floor(pos);
+        const frac = pos - idx;
+        const val = sig[idx] * (1 - frac) + sig[idx + 1] * frac;
+        sum += val;
+        count++;
+      }
+      if (count > 0) {
+        const avg = sum / count;
+        if (avg > bestPhaseEnergy) bestPhaseEnergy = avg;
+      }
+    }
+    return bestPhaseEnergy;
+  }
+
+  /**
+   * Align beat 1 phase (sub-millisecond accuracy) and determine the 4-beat bar downbeat.
+   */
+  function alignBeatGrid(features, mono, bpm, sampleRate) {
+    const { kickOnset, onset, subEnv, midEnv, highEnv, hopRate, numHops } = features;
+    const beatFrames = (60 * sampleRate) / bpm;
+    const beatHops = (60 * hopRate) / bpm;
+
+    // 1. Find exact beat phase within [0, beatHops) at 1/4-hop resolution
+    const phaseSteps = Math.max(32, Math.round(beatHops * 4));
+    let bestPhaseHops = 0;
+    let bestScore = -1;
+
+    for (let s = 0; s < phaseSteps; s++) {
+      const ph = (s / phaseSteps) * beatHops;
+      let score = 0;
+      let count = 0;
+      for (let pos = ph; pos < numHops - 1; pos += beatHops) {
+        const i = Math.floor(pos);
+        const f = pos - i;
+        const k = kickOnset[i] * (1 - f) + kickOnset[i + 1] * f;
+        const o = onset[i] * (1 - f) + onset[i + 1] * f;
+        score += 0.72 * k + 0.28 * o;
+        count++;
+      }
+      if (count > 0 && score / count > bestScore) {
+        bestScore = score / count;
+        bestPhaseHops = ph;
+      }
+    }
+
+    // Convert hop phase to sample frame and refine to nearest kick transient attack
+    let beatPhaseFrames = bestPhaseHops * HOP_SIZE;
+    // Slight anticipation nudge: onset derivative peaks ~0.5 hop after transient start
+    beatPhaseFrames = (beatPhaseFrames - HOP_SIZE * 0.45 + beatFrames) % beatFrames;
+    // Handle circular wraparound right near frame 0 (common on mastered tracks starting dead on Beat 1!)
+    if (beatPhaseFrames > beatFrames * 0.92) {
+      beatPhaseFrames = 0;
+    }
+
+    // 2. Find which of the 4 beats mod 4 is the musical Bar 1 downbeat
+    const totalBeats = Math.floor((mono.length - beatPhaseFrames) / beatFrames);
+    let bestDownbeatMod = 0;
+    if (totalBeats >= 16) {
+      // Measure beat-level 3-band energy vector
+      const beatVecs = [];
+      for (let b = 0; b < totalBeats; b++) {
+        const h0 = Math.floor((beatPhaseFrames + b * beatFrames) / HOP_SIZE);
+        const h1 = Math.min(numHops, Math.floor((beatPhaseFrames + (b + 1) * beatFrames) / HOP_SIZE));
+        let s = 0, m = 0, hi = 0;
+        const c = Math.max(1, h1 - h0);
+        for (let h = h0; h < h1; h++) {
+          s += subEnv[h];
+          m += midEnv[h];
+          hi += highEnv[h];
+        }
+        beatVecs.push([s / c, m / c, hi / c]);
+      }
+
+      // Score each downbeat phase (0,1,2,3) by how strongly 4-bar (16-beat) transitions
+      // align with spectral/energy changes + crash/high-hat accents on beat 1!
+      let bestModScore = -1;
+      for (let mod = 0; mod < 4; mod++) {
+        let changeSum = 0;
+        let count = 0;
+        for (let b = mod + 16; b + 16 < totalBeats; b += 16) {
+          // Compare 4-beat bar before boundary vs 4-beat bar after boundary
+          const before = [0, 0, 0];
+          const after = [0, 0, 0];
+          for (let k = 0; k < 4; k++) {
+            for (let d = 0; d < 3; d++) {
+              before[d] += beatVecs[b - 4 + k][d];
+              after[d] += beatVecs[b + k][d];
+            }
+          }
+          const diff =
+            Math.abs(after[0] - before[0]) * 1.4 +
+            Math.abs(after[1] - before[1]) * 1.0 +
+            Math.abs(after[2] - before[2]) * 1.1;
+          changeSum += diff;
+          count++;
+        }
+        // Slight preference for beat 0 when scores tie (most mastered tracks start on bar 1 beat 1!)
+        const startBias = mod === 0 ? 1.08 : 1.0;
+        const sc = (count > 0 ? changeSum / count : 0) * startBias;
+        if (sc > bestModScore) {
+          bestModScore = sc;
+          bestDownbeatMod = mod;
+        }
+      }
+    }
+
+    const barFrames = beatFrames * 4;
+    const gridOffsetFrames = Math.round(beatPhaseFrames + bestDownbeatMod * beatFrames);
+    const totalBars = Math.max(1, Math.floor((mono.length - gridOffsetFrames) / barFrames));
+
+    return {
+      bpm,
+      beatFrames,
+      barFrames,
+      gridOffsetFrames,
+      totalBars,
+    };
+  }
+
+  /**
+   * Compute rich bar-level feature vectors (4-band energy, kick presence, 16th-note groove profile).
+   */
+  function computeBarFeatures(features, grid) {
+    const { subEnv, lowMidEnv, hiMidEnv, midEnv, highEnv, fullEnv, numHops } = features;
+    const { barFrames, gridOffsetFrames, totalBars } = grid;
+    const bars = [];
+
+    for (let b = 0; b < totalBars; b++) {
+      const fStart = gridOffsetFrames + b * barFrames;
+      const fEnd = fStart + barFrames;
+      const hStart = Math.max(0, Math.floor(fStart / HOP_SIZE));
+      const hEnd = Math.min(numHops, Math.ceil(fEnd / HOP_SIZE));
+      const count = Math.max(1, hEnd - hStart);
+
+      let sub = 0, lowMid = 0, hiMid = 0, mid = 0, high = 0, full = 0;
+      for (let h = hStart; h < hEnd; h++) {
+        sub += subEnv[h];
+        lowMid += lowMidEnv ? lowMidEnv[h] : midEnv[h] * 0.5;
+        hiMid += hiMidEnv ? hiMidEnv[h] : midEnv[h] * 0.5;
+        mid += midEnv[h];
+        high += highEnv[h];
+        full += fullEnv[h];
+      }
+      sub /= count;
+      lowMid /= count;
+      hiMid /= count;
+      mid /= count;
+      high /= count;
+      full /= count;
+
+      // 16-step rhythmic groove profile (sub + mid + high)
+      const stepSub = new Float32Array(16);
+      const stepMid = new Float32Array(16);
+      const stepHigh = new Float32Array(16);
+      for (let step = 0; step < 16; step++) {
+        const sf0 = fStart + (step / 16) * barFrames;
+        const sf1 = fStart + ((step + 1) / 16) * barFrames;
+        const sh0 = Math.max(0, Math.floor(sf0 / HOP_SIZE));
+        const sh1 = Math.min(numHops, Math.max(sh0 + 1, Math.ceil(sf1 / HOP_SIZE)));
+        let ss = 0, sm = 0, sh = 0;
+        const sc = Math.max(1, sh1 - sh0);
+        for (let h = sh0; h < sh1; h++) {
+          ss += subEnv[h];
+          sm += midEnv[h];
+          sh += highEnv[h];
+        }
+        stepSub[step] = ss / sc;
+        stepMid[step] = sm / sc;
+        stepHigh[step] = sh / sc;
+      }
+
+      // Kick presence metric: energy on quarter-note beats (steps 0,4,8,12) vs offbeats (2,6,10,14)
+      const onBeatSub = (stepSub[0] + stepSub[4] + stepSub[8] + stepSub[12]) * 0.25;
+      const offBeatSub = (stepSub[2] + stepSub[6] + stepSub[10] + stepSub[14]) * 0.25;
+      const kickPulse = Math.max(0, onBeatSub - offBeatSub * 0.72);
+
+      // Build unified 21-dim 4-band + 16-step feature vector
+      const vec = new Float32Array(21);
+      vec[0] = sub * 3.0;
+      vec[1] = lowMid * 2.8;
+      vec[2] = hiMid * 2.8;
+      vec[3] = high * 2.8;
+      vec[4] = kickPulse * 4.0;
+      for (let step = 0; step < 16; step++) {
+        vec[5 + step] = stepSub[step] * 1.2 + stepMid[step] * 1.0 + stepHigh[step] * 1.1;
+      }
+
+      bars.push({
+        index: b,
+        startFrame: Math.round(fStart),
+        endFrame: Math.round(fEnd),
+        sub,
+        lowMid,
+        hiMid,
+        mid,
+        high,
+        full,
+        kickPulse,
+        vec,
+      });
+    }
+
+    // Compute track medians for relative classification
+    const sortedSub = bars.map((b) => b.sub).sort((a, b) => a - b);
+    const sortedFull = bars.map((b) => b.full).sort((a, b) => a - b);
+    const sortedHigh = bars.map((b) => b.high).sort((a, b) => a - b);
+    const sortedKick = bars.map((b) => b.kickPulse).sort((a, b) => a - b);
+    const median = (arr) => arr[Math.floor(arr.length * 0.5)] || 1e-6;
+    const p75 = (arr) => arr[Math.floor(arr.length * 0.75)] || 1e-6;
+
+    const stats = {
+      medSub: median(sortedSub),
+      medFull: median(sortedFull),
+      medHigh: median(sortedHigh),
+      medKick: median(sortedKick),
+      p75Full: p75(sortedFull),
+      p75Sub: p75(sortedSub),
+    };
+
+    // Flag whether each bar has an active 4/4 kick
+    const kickThresh = Math.max(stats.medKick * 0.48, stats.medSub * 0.14);
+    for (const bar of bars) {
+      bar.hasKick = bar.kickPulse >= kickThresh && bar.sub >= stats.medSub * 0.45;
+    }
+
+    return { bars, stats };
+  }
+
+  /**
+   * Cosine + amplitude-aware similarity between two bar feature vectors (returns 0..1).
+   */
+  function barSimilarity(a, b) {
+    const va = a.vec;
+    const vb = b.vec;
+    let dot = 0, na = 0, nb = 0;
+    for (let i = 0; i < va.length; i++) {
+      dot += va[i] * vb[i];
+      na += va[i] * va[i];
+      nb += vb[i] * vb[i];
+    }
+    const denom = Math.sqrt(na * nb);
+    if (denom < 1e-9) return 1.0;
+    const cos = Math.max(0, dot / denom);
+
+    // Also penalize large overall loudness mismatch (important for smooth loop seams!)
+    const maxMag = Math.max(Math.sqrt(na), Math.sqrt(nb), 1e-9);
+    const minMag = Math.min(Math.sqrt(na), Math.sqrt(nb));
+    const ampRatio = minMag / maxMag;
+
+    return cos * (0.45 + 0.55 * ampRatio);
+  }
+
+  /**
+   * Foote Checkerboard Novelty curve over bars to pinpoint true musical section transitions.
+   */
+  function computeStructuralNovelty(bars) {
+    const N = bars.length;
+    const novelty = new Float32Array(N);
+    const L = Math.min(4, Math.max(2, Math.floor(N / 8)));
+
+    // Precompute Gaussian weights for checkerboard kernel
+    const sigma = L * 0.65;
+    for (let i = L; i < N - L; i++) {
+      let within = 0;
+      let across = 0;
+      let wWithin = 0;
+      let wAcross = 0;
+
+      for (let p = -L; p < L; p++) {
+        for (let q = -L; q < L; q++) {
+          const w = Math.exp(-(p * p + q * q) / (2 * sigma * sigma));
+          const sim = barSimilarity(bars[i + p], bars[i + q]);
+          const sameSide = (p < 0 && q < 0) || (p >= 0 && q >= 0);
+          if (sameSide) {
+            within += w * sim;
+            wWithin += w;
+          } else {
+            across += w * sim;
+            wAcross += w;
+          }
+        }
+      }
+
+      const rawNov = Math.max(0, within / Math.max(1e-6, wWithin) - across / Math.max(1e-6, wAcross));
+
+      // Boost boundaries where the 4/4 kick drops out (breakdown) or slams back in (drop)!
+      const kickBefore =
+        (bars[i - 1].hasKick ? 0.6 : 0) + (i >= 2 && bars[i - 2].hasKick ? 0.4 : 0);
+      const kickAfter =
+        (bars[i].hasKick ? 0.6 : 0) + (i + 1 < N && bars[i + 1].hasKick ? 0.4 : 0);
+      const kickTransition = Math.abs(kickAfter - kickBefore);
+
+      // Phrase-alignment bonus (techno transitions occur strongly on multiples of 4 or 8 bars)
+      const phraseBonus = i % 8 === 0 ? 1.32 : i % 4 === 0 ? 1.16 : i % 2 === 0 ? 0.92 : 0.68;
+
+      novelty[i] = (rawNov + kickTransition * 0.28) * phraseBonus;
+    }
+
+    normalizePositive(novelty);
+    return novelty;
+  }
+
+  /**
+   * Evaluate how cleanly a candidate loop [loopBar, loopBar + lenBars) repeats!
+   * Returns score in [0..100] plus breakdown.
+   */
+  function scoreLoopCandidate(bars, stats, loopBar, lenBars) {
+    const N = bars.length;
+    const endBar = loopBar + lenBars;
+    if (loopBar < 0 || endBar > N || lenBars < 1) return 0;
+
+    // 1. Internal stability: compare adjacent bars & halves inside the loop
+    let internalSum = 0;
+    let internalCount = 0;
+    for (let i = loopBar; i < endBar - 1; i++) {
+      internalSum += barSimilarity(bars[i], bars[i + 1]);
+      internalCount++;
+    }
+    // Also check periodic repetition inside 4/8-bar loops (e.g. bar 0 vs bar 2, bar 0 vs bar 4)
+    if (lenBars >= 4) {
+      const half = lenBars >> 1;
+      for (let i = 0; i < half; i++) {
+        internalSum += barSimilarity(bars[loopBar + i], bars[loopBar + half + i]) * 1.3;
+        internalCount += 1.3;
+      }
+    }
+    const internalScore = internalCount > 0 ? internalSum / internalCount : 0.85;
+
+    // 2. Seam continuity: when playback jumps from bar[endBar - 1] back to bar[loopBar],
+    // how closely do the tail bar and head bar match in spectral + rhythmic energy?
+    // (Do NOT compare against bar[endBar], because bar[endBar] may be the next musical section!)
+    const wrapDirect = barSimilarity(bars[endBar - 1], bars[loopBar]);
+    const seamScore = lenBars >= 2
+      ? 0.65 * wrapDirect + 0.35 * barSimilarity(bars[endBar - 1], bars[loopBar + 1])
+      : wrapDirect;
+
+    // 3. Penalize energy drift / sweeps / builds / fade-outs across the loop
+    const startEnergy = bars[loopBar].full;
+    const endEnergy = bars[endBar - 1].full;
+    const maxE = Math.max(startEnergy, endEnergy, 1e-6);
+    const driftPenalty = Math.abs(endEnergy - startEnergy) / maxE; // 0 = flat steady groove, 1 = huge ramp
+
+    // 4. Penalize near-silence loops
+    let avgFull = 0;
+    for (let i = loopBar; i < endBar; i++) avgFull += bars[i].full;
+    avgFull /= lenBars;
+    const silenceFactor = avgFull < stats.medFull * 0.08 ? 0.35 : avgFull < stats.medFull * 0.2 ? 0.72 : 1.0;
+
+    // 5. Kick consistency inside the loop (avoid slicing half-kick / half-breakdown!)
+    let kickBars = 0;
+    for (let i = loopBar; i < endBar; i++) if (bars[i].hasKick) kickBars++;
+    const kickPurity = Math.max(kickBars, lenBars - kickBars) / lenBars; // 1.0 = all kick OR all breakdown
+
+    const raw =
+      (0.46 * seamScore + 0.32 * internalScore + 0.22 * kickPurity) *
+      (1 - 0.35 * driftPenalty) *
+      silenceFactor;
+
+    return Math.round(Math.max(15, Math.min(99, raw * 100)));
+  }
+
+  /**
+   * Snap a sample frame to the nearest positive-going zero crossing within ±maxRadius frames.
+   */
+  function snapZeroCrossing(mono, targetFrame, maxRadius) {
+    const N = mono.length;
+    const center = Math.max(1, Math.min(N - 2, Math.round(targetFrame)));
+    const rad = maxRadius != null ? maxRadius : 220;
+
+    let bestIdx = center;
+    let bestCost = Infinity;
+
+    const lo = Math.max(1, center - rad);
+    const hi = Math.min(N - 2, center + rad);
+
+    for (let i = lo; i <= hi; i++) {
+      const prev = mono[i - 1];
+      const curr = mono[i];
+      // Prefer positive-going zero crossing (prev <= 0 && curr >= 0) closest to center
+      if (prev <= 0 && curr >= 0) {
+        const dist = Math.abs(i - center);
+        const amp = Math.abs(curr);
+        const cost = dist + amp * 80;
+        if (cost < bestCost) {
+          bestCost = cost;
+          bestIdx = i;
+        }
+      }
+    }
+
+    if (bestCost < Infinity) return bestIdx;
+
+    // Fallback: minimum absolute amplitude
+    let minAbs = Infinity;
+    for (let i = lo; i <= hi; i++) {
+      const a = Math.abs(mono[i]);
+      if (a < minAbs) {
+        minAbs = a;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  /**
+   * Auto-label a slice musically from its position and spectral/kick characteristics.
+   */
+  function classifySliceLabel(bars, stats, startBar, loopBar, endBar, sliceIdx, totalSlices) {
+    const totalBars = bars.length;
+    const loopBars = bars.slice(loopBar, endBar);
+    if (!loopBars.length) return `SLICE ${sliceIdx + 1}`;
+
+    let avgFull = 0, avgSub = 0, avgHigh = 0, kickFrac = 0;
+    for (const b of loopBars) {
+      avgFull += b.full;
+      avgSub += b.sub;
+      avgHigh += b.high;
+      if (b.hasKick) kickFrac++;
+    }
+    avgFull /= loopBars.length;
+    avgSub /= loopBars.length;
+    avgHigh /= loopBars.length;
+    kickFrac /= loopBars.length;
+
+    // Check lead-in characteristics (e.g., kickless build leading into a kick drop!)
+    let leadHasKick = null;
+    if (loopBar > startBar) {
+      const leadBars = bars.slice(startBar, loopBar);
+      const lk = leadBars.filter((b) => b.hasKick).length / leadBars.length;
+      leadHasKick = lk >= 0.5;
+    }
+
+    if (sliceIdx === 0 && startBar < Math.max(8, totalBars * 0.14)) {
+      return kickFrac >= 0.5 ? 'INTRO GROOVE' : 'INTRO';
+    }
+    if (sliceIdx === totalSlices - 1 && endBar > totalBars * 0.85 && avgFull < stats.p75Full * 0.92) {
+      return 'OUTRO';
+    }
+    if (leadHasKick === false && kickFrac >= 0.65) {
+      return 'BUILD -> DROP';
+    }
+    if (kickFrac < 0.35) {
+      return avgFull > stats.medFull * 0.72 ? 'BREAK / TENSION' : 'BREAKDOWN';
+    }
+    if (avgFull >= stats.p75Full * 0.96 && avgHigh >= stats.medHigh * 1.05) {
+      return 'PEAK GROOVE';
+    }
+    if (avgHigh >= stats.medHigh * 1.15) {
+      return 'HATS / PERC';
+    }
+    if (avgSub >= stats.p75Sub * 0.95 && avgHigh < stats.medHigh * 0.85) {
+      return 'DEEP SUB';
+    }
+    return 'MAIN GROOVE';
+  }
+
+  /**
+   * Compute mean feature profile of a bar range [b0, b1) for comparing two slice loops.
+   * Tracks both the 21-dim rhythmic/spectral vector AND normalized 4-band timbral balance
+   * so two 4/4 kick sections with different synths/hats/claps stay cleanly distinguishable!
+   */
+  function meanLoopProfile(bars, b0, b1) {
+    const start = Math.max(0, b0);
+    const end = Math.min(bars.length, Math.max(start + 1, b1));
+    const dim = bars[0].vec.length;
+    const vec = new Float32Array(dim);
+    let count = 0;
+    let kickFrac = 0;
+    let sub = 0, lowMid = 0, hiMid = 0, high = 0, full = 0;
+    for (let i = start; i < end; i++) {
+      const b = bars[i];
+      const v = b.vec;
+      for (let d = 0; d < dim; d++) vec[d] += v[d];
+      if (b.hasKick) kickFrac++;
+      sub += b.sub;
+      lowMid += b.lowMid;
+      hiMid += b.hiMid;
+      high += b.high;
+      full += b.full;
+      count++;
+    }
+    if (count > 0) {
+      for (let d = 0; d < dim; d++) vec[d] /= count;
+      kickFrac /= count;
+      sub /= count;
+      lowMid /= count;
+      hiMid /= count;
+      high /= count;
+      full /= count;
+    }
+    return { vec, kickFrac, bands: [sub, lowMid, hiMid, high], full };
+  }
+
+  /**
+   * Similarity (0..1) between two mean loop profiles.
+   * Blends rhythmic vector similarity with relative 4-band timbral distance (in log/ratio space)
+   * so adding hats, claps, acid leads, or basslines produces a clear drop in similarity.
+   */
+  function loopProfileSimilarity(pA, pB) {
+    const rhythmSim = barSimilarity(pA, pB);
+
+    // 4-band relative ratio similarity (catches hat/clap/synth layer changes even under identical 4/4 kicks!)
+    let bandSimSum = 0;
+    const weights = [0.22, 0.24, 0.28, 0.26];
+    for (let k = 0; k < 4; k++) {
+      const a = pA.bands[k] + 1e-5;
+      const b = pB.bands[k] + 1e-5;
+      bandSimSum += weights[k] * (Math.min(a, b) / Math.max(a, b));
+    }
+
+    const kickPenalty = Math.abs(pA.kickFrac - pB.kickFrac) * 0.3;
+    return Math.max(0, 0.45 * rhythmSim + 0.55 * bandSimSum - kickPenalty);
+  }
+
+  /**
+   * Generate musical Octatrack slices with Start -> Loop -> End parameters.
+   *
+   * Strategies:
+   * - 'progression' (Full Track 100% — Default):
+   *     Covers 100% of the track contiguously (Slice[i].end === Slice[i+1].start) with ZERO gaps!
+   *     Every Start lands on a musically interesting change (Intro, Kick Entry, Perc, Breakdown,
+   *     Build -> Drop, Peak, Outro). Slices can naturally be long (playing the whole section evolution
+   *     from Start) while locking into a seamless Loop -> End at the tail of the section.
+   *     Includes smart pre-build pullback so rising fills/builds become the Lead-In of the NEXT slice
+   *     rather than polluting the previous slice's loop!
+   * - 'loops' (Pure Loops S = L):
+   *     Isolated pure seamless loops where Start === Loop.
+   * - 'dense' (Dense Contiguous 100%):
+   *     100% contiguous coverage with denser phrase-level slice boundaries.
+   */
+  function generateSlices(mono, features, grid, barData, options) {
+    const opts = options || {};
+    const strategy = opts.strategy || 'progression';
+    const sensitivity = Math.max(5, Math.min(100, opts.sensitivity != null ? Number(opts.sensitivity) : 50));
+    const minLoopBars = Math.max(2, Math.min(16, opts.minLoopBars != null ? parseInt(opts.minLoopBars, 10) : (opts.loopBars > 0 ? opts.loopBars : 4)));
+    const loopSpanMode = opts.loopSpanMode || (opts.loopBars > 0 ? 'exact' : 'auto');
+    const distinctMode = opts.distinctMode || 'adjacent';
+    const targetSliceCount = opts.targetSlices || 0;
+    const snapZero = opts.zeroCross !== false;
+
+    const { bars, stats } = barData;
+    const N = bars.length;
+    const totalFrames = mono.length;
+
+    if (N < 2) {
+      return [
+        {
+          id: uid(),
+          label: 'FULL TRACK',
+          start: 0,
+          loop: 0,
+          end: totalFrames,
+          loopEnabled: true,
+          quality: 80,
+          startBar: 0,
+          loopBar: 0,
+          endBar: N,
+        },
+      ];
+    }
+
+    const novelty = computeStructuralNovelty(bars);
+    const sensNorm = sensitivity / 100; // 0.05 .. 1.0
+    const isContiguous = strategy !== 'loops';
+
+    // Map sensitivity to novelty threshold
+    const novThreshold = Math.max(0.025, 0.36 * Math.pow(1 - sensNorm, 1.45) + 0.02);
+
+    // Minimum section spacing respects minLoopBars
+    const spacingMult = minLoopBars >= 8 ? 1.0 : (1.35 - 0.35 * sensNorm);
+    const baseMinSpacing = Math.max(
+      minLoopBars,
+      strategy === 'dense' ? minLoopBars : Math.round(minLoopBars * spacingMult)
+    );
+
+    const maxAllowedSlices = targetSliceCount > 0
+      ? Math.min(64, Math.max(2, targetSliceCount))
+      : Math.min(64, Math.max(3, Math.floor(N / minLoopBars)));
+
+    // 1. Peak-pick interesting structural Start points from novelty curve
+    let boundaries = [0];
+    const candidates = [];
+
+    for (let i = baseMinSpacing; i <= N - minLoopBars; i++) {
+      const isPeak =
+        novelty[i] >= novelty[i - 1] &&
+        novelty[i] >= novelty[i + 1] &&
+        novelty[i] >= novThreshold;
+      if (isPeak) {
+        candidates.push({ bar: i, score: novelty[i] });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+
+    for (const cand of candidates) {
+      if (boundaries.length >= maxAllowedSlices) break;
+      const tooClose = boundaries.some((b) => Math.abs(b - cand.bar) < baseMinSpacing);
+      if (!tooClose && N - cand.bar >= minLoopBars) {
+        boundaries.push(cand.bar);
+      }
+    }
+
+    boundaries.sort((a, b) => a - b);
+
+    // Subdivide largest spans when user explicitly requested a targetSlices count or Dense mode
+    const shouldSubdivide = targetSliceCount > 0 || strategy === 'dense';
+    const desiredMinCount = targetSliceCount > 0
+      ? Math.min(maxAllowedSlices, targetSliceCount)
+      : Math.min(32, Math.max(4, Math.floor(N / Math.max(4, minLoopBars))));
+
+    if (shouldSubdivide) {
+      let guard = 0;
+      while (boundaries.length < desiredMinCount && guard++ < 64) {
+        let bestIdx = -1;
+        let bestSpan = 0;
+        for (let i = 0; i < boundaries.length; i++) {
+          const b0 = boundaries[i];
+          const b1 = i + 1 < boundaries.length ? boundaries[i + 1] : N;
+          const span = b1 - b0;
+          if (span >= minLoopBars * 2 && span > bestSpan) {
+            bestSpan = span;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx < 0) break;
+
+        const b0 = boundaries[bestIdx];
+        const b1 = bestIdx + 1 < boundaries.length ? boundaries[bestIdx + 1] : N;
+        let bestSplit = b0 + Math.floor((b1 - b0) / 2);
+        let bestSplitScore = -1;
+        for (let k = b0 + minLoopBars; k <= b1 - minLoopBars; k++) {
+          const phraseW = k % 4 === 0 ? 1.25 : 1.0;
+          const sc = (novelty[k] + 0.01) * phraseW;
+          if (sc > bestSplitScore) {
+            bestSplitScore = sc;
+            bestSplit = k;
+          }
+        }
+        boundaries.splice(bestIdx + 1, 0, bestSplit);
+      }
+    }
+
+    // Helper: pick best tail loop length [endBar - lenB, endBar] for a contiguous section [startBar, endBar]
+    function chooseTailLoop(secStart, secEnd) {
+      const secLen = secEnd - secStart;
+      const effectiveMin = Math.min(minLoopBars, Math.max(1, secLen));
+      let choices;
+      if (loopSpanMode === 'exact') {
+        choices = [effectiveMin];
+      } else if (loopSpanMode === 'wide') {
+        choices = [];
+        for (const c of [16, 8, 4, 2]) {
+          if (c >= effectiveMin && c <= secLen) choices.push(c);
+        }
+        if (!choices.length) choices = [effectiveMin];
+      } else {
+        const dbl = Math.min(16, effectiveMin * 2);
+        choices = dbl <= secLen && dbl > effectiveMin ? [dbl, effectiveMin] : [effectiveMin];
+      }
+
+      let bestLen = choices[0];
+      let bestScore = -1;
+      for (const lenB of choices) {
+        const lb = secEnd - lenB;
+        let sc = scoreLoopCandidate(bars, stats, lb, lenB);
+        // Gentle preference for 8B / 4B hypnotic loops when seam scores are close
+        if (lenB >= 8) sc += 2.0;
+        else if (lenB >= 4) sc += 1.0;
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestLen = lenB;
+        }
+      }
+      const loopBar = Math.max(secStart, secEnd - bestLen);
+      const quality = scoreLoopCandidate(bars, stats, loopBar, secEnd - loopBar);
+      return { loopBar, endBar: secEnd, quality };
+    }
+
+    // 2. Smart Pre-Build Boundary Pullback (for Contiguous 100% mode):
+    // ONLY pull back a boundary when the tail immediately before `curB` is genuinely unstable
+    // (like a rising snare build / filter sweep into a drop) — never pull off a clean steady cut!
+    if (isContiguous && boundaries.length > 1) {
+      for (let i = 1; i < boundaries.length; i++) {
+        const prevStart = boundaries[i - 1];
+        const curB = boundaries[i];
+        const nextEnd = i + 1 < boundaries.length ? boundaries[i + 1] : N;
+        const curTail = chooseTailLoop(prevStart, curB);
+
+        // Check if the final 4 bars before curB have strong energy ramp/instability (a riser/build!)
+        const tailCheckStart = Math.max(prevStart, curB - 4);
+        const eStart = bars[tailCheckStart].full;
+        const eEnd = bars[Math.max(0, curB - 1)].full;
+        const tailRamp = Math.abs(eEnd - eStart) / Math.max(eStart, eEnd, 1e-6);
+        const isUnstableBuild = curTail.quality < 78 || tailRamp > 0.24;
+
+        if (isUnstableBuild) {
+          let bestB = curB;
+          let bestGain = 0;
+          for (const shift of [4, 2]) {
+            const candB = curB - shift;
+            if (candB - prevStart < minLoopBars) continue;
+            if (nextEnd - candB < minLoopBars) continue;
+            // Don't pull back across a kick-on / kick-off transition (keep breakdown/kick starts razor-exact!)
+            if (bars[candB].hasKick !== bars[curB - 1].hasKick) continue;
+            const pulledTail = chooseTailLoop(prevStart, candB);
+            const gain = pulledTail.quality - curTail.quality;
+            if (gain >= 8 && gain > bestGain) {
+              bestGain = gain;
+              bestB = candB;
+            }
+          }
+          boundaries[i] = bestB;
+        }
+      }
+    }
+
+    // 3. Deduplication pass:
+    // In Contiguous mode with 'adjacent' (Skip Similar), MERGE similar adjacent sections
+    // by removing the redundant boundary so 100% of the track stays continuously covered!
+    const maxAllowedSim = distinctMode === 'off'
+      ? 1.01
+      : Math.min(0.975, 0.79 + sensNorm * 0.19);
+
+    if (isContiguous && distinctMode === 'adjacent' && boundaries.length > 1) {
+      let merged = true;
+      while (merged && boundaries.length > 1) {
+        merged = false;
+        for (let i = 1; i < boundaries.length; i++) {
+          const prevStart = boundaries[i - 1];
+          const midB = boundaries[i];
+          const nextEnd = i + 1 < boundaries.length ? boundaries[i + 1] : N;
+
+          const prevTail = chooseTailLoop(prevStart, midB);
+          const nextTail = chooseTailLoop(midB, nextEnd);
+          const pA = meanLoopProfile(bars, prevTail.loopBar, prevTail.endBar);
+          const pB = meanLoopProfile(bars, nextTail.loopBar, nextTail.endBar);
+          const sim = loopProfileSimilarity(pA, pB);
+
+          if (sim > maxAllowedSim) {
+            // Merge section i into section i-1 -> zero gaps, 100% track coverage preserved!
+            boundaries.splice(i, 1);
+            merged = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // 4. Build candidate slices
+    const rawSlices = [];
+    for (let sIdx = 0; sIdx < boundaries.length; sIdx++) {
+      const secStart = boundaries[sIdx];
+      const secEnd = sIdx + 1 < boundaries.length ? boundaries[sIdx + 1] : N;
+      const secLen = secEnd - secStart;
+      if (secLen < 1) continue;
+
+      if (isContiguous) {
+        // 100% Contiguous: Start = secStart (exact boundary), End = secEnd (exact next boundary!),
+        // Loop = best musical tail loop [loopBar, secEnd]. Slice can naturally be long!
+        const tail = chooseTailLoop(secStart, secEnd);
+        const profile = meanLoopProfile(bars, tail.loopBar, tail.endBar);
+        rawSlices.push({
+          startBar: secStart,
+          loopBar: tail.loopBar,
+          endBar: secEnd,
+          quality: tail.quality,
+          profile,
+          isLast: sIdx === boundaries.length - 1,
+        });
+      } else {
+        // Pure Loops mode (S = L): find best isolated loop window inside [secStart, secEnd]
+        const effectiveMinLoop = Math.min(minLoopBars, secLen);
+        let loopChoices;
+        if (loopSpanMode === 'exact') {
+          loopChoices = [effectiveMinLoop];
+        } else if (loopSpanMode === 'wide') {
+          loopChoices = [];
+          for (const cand of [16, 8, 4, 2]) {
+            if (cand >= effectiveMinLoop && cand <= secLen) loopChoices.push(cand);
+          }
+          if (!loopChoices.length) loopChoices = [effectiveMinLoop];
+        } else {
+          const doubleMin = Math.min(16, effectiveMinLoop * 2);
+          loopChoices = doubleMin <= secLen && doubleMin > effectiveMinLoop
+            ? [doubleMin, effectiveMinLoop]
+            : [effectiveMinLoop];
+        }
+
+        let bestLoopBar = secStart;
+        let bestLoopLen = loopChoices[0];
+        let bestScore = -1;
+
+        for (const lenB of loopChoices) {
+          if (lenB > secLen) continue;
+          const step = secLen >= 8 ? 2 : 1;
+          for (let lb = secStart; lb <= secEnd - lenB; lb += step) {
+            let sc = scoreLoopCandidate(bars, stats, lb, lenB);
+            if (lenB >= 8) sc += 1.8;
+            else if (lenB >= 4) sc += 1.0;
+            if (sc > bestScore) {
+              bestScore = sc;
+              bestLoopBar = lb;
+              bestLoopLen = lenB;
+            }
+          }
+        }
+
+        const sliceEndBar = Math.min(N, bestLoopBar + bestLoopLen);
+        const quality = scoreLoopCandidate(bars, stats, bestLoopBar, sliceEndBar - bestLoopBar);
+        const profile = meanLoopProfile(bars, bestLoopBar, sliceEndBar);
+        rawSlices.push({
+          startBar: bestLoopBar,
+          loopBar: bestLoopBar,
+          endBar: sliceEndBar,
+          quality,
+          profile,
+          isLast: sIdx === boundaries.length - 1,
+        });
+      }
+    }
+
+    // Apply Deduplication for 'unique' (global) or non-contiguous 'adjacent'
+    const kept = [];
+    for (let i = 0; i < rawSlices.length; i++) {
+      const cand = rawSlices[i];
+      if (kept.length === 0 || distinctMode === 'off' || (isContiguous && distinctMode === 'adjacent')) {
+        kept.push(cand);
+        continue;
+      }
+
+      let isDuplicate = false;
+      if (distinctMode === 'adjacent') {
+        const prev = kept[kept.length - 1];
+        if (loopProfileSimilarity(prev.profile, cand.profile) > maxAllowedSim) {
+          isDuplicate = true;
+          if (cand.quality > prev.quality + 6) kept[kept.length - 1] = cand;
+        }
+      } else if (distinctMode === 'unique') {
+        for (let j = 0; j < kept.length; j++) {
+          if (loopProfileSimilarity(kept[j].profile, cand.profile) > maxAllowedSim) {
+            isDuplicate = true;
+            break;
+          }
+        }
+      }
+
+      if (!isDuplicate) kept.push(cand);
+    }
+
+    // 5. Materialize exact sample-frame slices!
+    // In Contiguous mode, guarantee sample-exact continuity: Slice[i].end === Slice[i+1].start,
+    // Slice[0].start === bar 0 (or 0), and Slice[last].end === totalFrames (100% coverage!).
+    const slices = [];
+
+    if (isContiguous && distinctMode !== 'unique') {
+      // Pre-compute exact zero-crossing boundary frames shared between adjacent slices
+      const boundaryFrames = [];
+      for (let i = 0; i < kept.length; i++) {
+        const rawStart = i === 0 ? 0 : Math.max(0, Math.min(totalFrames - 2, bars[kept[i].startBar].startFrame));
+        boundaryFrames.push(i === 0 ? 0 : (snapZero ? snapZeroCrossing(mono, rawStart, 180) : rawStart));
+      }
+      // Final slice ends cleanly at the end of the track (or last bar if near end)
+      const lastEndBarFrame = kept.length ? bars[kept[kept.length - 1].endBar - 1].endFrame : totalFrames;
+      const finalEndFrame = Math.abs(totalFrames - lastEndBarFrame) < grid.barFrames * 0.5
+        ? totalFrames
+        : Math.min(totalFrames, lastEndBarFrame);
+      boundaryFrames.push(finalEndFrame);
+
+      for (let i = 0; i < kept.length; i++) {
+        const k = kept[i];
+        const startFrame = boundaryFrames[i];
+        const endFrame = Math.max(startFrame + 64, boundaryFrames[i + 1]);
+        const loopBarsCount = Math.max(1, k.endBar - k.loopBar);
+        const exactLoopFrames = Math.round(loopBarsCount * grid.barFrames);
+
+        let loopFrame;
+        if (k.startBar === k.loopBar) {
+          loopFrame = startFrame;
+        } else {
+          // Anchor loopFrame backwards from endFrame by exactLoopFrames so loop period is beat-tight!
+          const targetLoop = Math.max(startFrame, endFrame - exactLoopFrames);
+          loopFrame = snapZero ? snapZeroCrossing(mono, targetLoop, 64) : targetLoop;
+          if (loopFrame < startFrame) loopFrame = startFrame;
+          if (loopFrame >= endFrame - 64) loopFrame = startFrame;
+        }
+
+        const label = classifySliceLabel(bars, stats, k.startBar, k.loopBar, k.endBar, i, kept.length);
+        slices.push({
+          id: uid(),
+          label,
+          start: startFrame,
+          loop: loopFrame,
+          end: endFrame,
+          loopEnabled: true,
+          quality: k.quality,
+          startBar: k.startBar,
+          loopBar: k.loopBar,
+          endBar: k.endBar,
+        });
+      }
+    } else {
+      for (let i = 0; i < kept.length; i++) {
+        const k = kept[i];
+        const rawStartFrame = Math.max(0, Math.min(totalFrames - 2, bars[k.startBar].startFrame));
+        const rawLoopFrame = Math.max(rawStartFrame, Math.min(totalFrames - 2, bars[k.loopBar].startFrame));
+        const exactLoopLengthFrames = Math.round((k.endBar - k.loopBar) * grid.barFrames);
+        const rawEndFrame = Math.max(rawLoopFrame + 1, Math.min(totalFrames, rawLoopFrame + exactLoopLengthFrames));
+
+        let startFrame = rawStartFrame;
+        let loopFrame = rawLoopFrame;
+        let endFrame = rawEndFrame;
+
+        if (snapZero) {
+          startFrame = snapZeroCrossing(mono, rawStartFrame, 220);
+          loopFrame = k.startBar === k.loopBar ? startFrame : snapZeroCrossing(mono, rawLoopFrame, 220);
+          const targetEnd = Math.min(totalFrames - 1, loopFrame + exactLoopLengthFrames);
+          endFrame = snapZeroCrossing(mono, targetEnd, 64);
+          if (endFrame <= loopFrame + 64) endFrame = Math.min(totalFrames, rawEndFrame);
+        }
+
+        const label = classifySliceLabel(bars, stats, k.startBar, k.loopBar, k.endBar, i, kept.length);
+        slices.push({
+          id: uid(),
+          label,
+          start: startFrame,
+          loop: loopFrame,
+          end: endFrame,
+          loopEnabled: true,
+          quality: k.quality,
+          startBar: k.startBar,
+          loopBar: k.loopBar,
+          endBar: k.endBar,
+        });
+      }
+    }
+
+    return slices;
+  }
+
+  /**
+   * Full track analysis entry point.
+   */
+  function analyzeTrack(mono, sampleRate, options) {
+    const opts = options || {};
+    const features = extractFeatures(mono, sampleRate, opts.waveformBins || 4096);
+
+    const bpmRes = opts.manualBpm
+      ? { bpm: opts.manualBpm, confidence: 1 }
+      : estimateBpm(features, opts);
+
+    const grid = alignBeatGrid(features, mono, bpmRes.bpm, sampleRate);
+    if (opts.gridOffsetFrames != null) {
+      grid.gridOffsetFrames = Math.max(0, Math.round(opts.gridOffsetFrames));
+      grid.totalBars = Math.max(1, Math.floor((mono.length - grid.gridOffsetFrames) / grid.barFrames));
+    }
+
+    const barData = computeBarFeatures(features, grid);
+    const slices = generateSlices(mono, features, grid, barData, opts);
+
+    return {
+      bpm: grid.bpm,
+      bpmConfidence: bpmRes.confidence,
+      grid,
+      features,
+      barData,
+      slices,
+    };
+  }
+
+  /**
+   * Re-slice using existing extracted features (instantaneous when user changes BPM, grid offset, or strategy!).
+   */
+  function resliceTrack(mono, sampleRate, existingFeatures, options) {
+    const opts = options || {};
+    const bpm = opts.manualBpm || 130;
+    const grid = alignBeatGrid(existingFeatures, mono, bpm, sampleRate);
+    if (opts.gridOffsetFrames != null) {
+      grid.gridOffsetFrames = Math.max(0, Math.round(opts.gridOffsetFrames));
+      grid.totalBars = Math.max(1, Math.floor((mono.length - grid.gridOffsetFrames) / grid.barFrames));
+    }
+    const barData = computeBarFeatures(existingFeatures, grid);
+    const slices = generateSlices(mono, existingFeatures, grid, barData, opts);
+    return { grid, barData, slices };
+  }
+
+  /**
+   * Synthesize a realistic 64-bar, 130 BPM stereo club techno track (44.1 kHz)
+   * with distinct Intro, Kick Entry, Main Groove, Hats/Perc, Breakdown, Tension Build, Main Drop, and Outro.
+   * Great for instant testing & verification without needing an external file!
+   */
+  function generateDemoTechnoTrack(bpm) {
+    const SR = 44100;
+    const tempo = bpm || 130;
+    const totalBars = 64;
+    const beatDur = 60 / tempo;
+    const barDur = beatDur * 4;
+    const stepDur = beatDur / 4; // 16th note
+    const totalFrames = Math.round(totalBars * barDur * SR);
+
+    const L = new Float32Array(totalFrames);
+    const R = new Float32Array(totalFrames);
+
+    // Deterministic pseudo-random noise generator for hi-hats & claps
+    let seed = 0x12345678;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return (seed / 0xFFFFFFFF) * 2 - 1;
+    };
+
+    // Acid 16-step pattern in F minor (Hz)
+    const acidNotes = [87.31, 87.31, 103.83, 87.31, 130.81, 87.31, 116.54, 87.31, 87.31, 103.83, 87.31, 155.56, 130.81, 116.54, 103.83, 87.31];
+    const stabSteps = [0, 3, 6, 11]; // classic dub techno chord rhythm
+
+    // Simple lowpass state for acid & dub synth
+    let acidLp = 0;
+    let padPhase1 = 0, padPhase2 = 0, padPhase3 = 0;
+    let dubPhase1 = 0, dubPhase2 = 0, dubPhase3 = 0;
+    let acidPhase = 0;
+
+    // Delay buffer for dub chord (dotted 8th = 3 steps)
+    const delayLen = Math.round(stepDur * 3 * SR);
+    const delayL = new Float32Array(delayLen);
+    const delayR = new Float32Array(delayLen);
+    let delayPtr = 0;
+
+    for (let i = 0; i < totalFrames; i++) {
+      const t = i / SR;
+      const barFloat = t / barDur;
+      const bar = Math.floor(barFloat);
+      const beatInBar = (barFloat - bar) * 4;
+      const tInBeat = (beatInBar - Math.floor(beatInBar)) * beatDur;
+      const stepFloat = (barFloat - bar) * 16;
+      const step = Math.floor(stepFloat) % 16;
+      const tInStep = (stepFloat - Math.floor(stepFloat)) * stepDur;
+
+      // Section choreography:
+      // 0..7   : Intro (dub pulse + atmospheric drone)
+      // 8..15  : Kick Entry (4/4 punchy kick + sub rumble + dub)
+      // 16..23 : Groove A (kick + crisp offbeat open hats + 16th closed hats)
+      // 24..31 : Perc Peak (kick + hats + clap + dub chords)
+      // 32..39 : Breakdown (no kick, lush minor pad + dub echoes)
+      // 40..43 : Tension Build (rising snare roll + filter sweep into bar 44!)
+      // 44..55 : Main Drop / Warehouse Peak (heavy kick + acid 303 + full hats + clap + rumble)
+      // 56..63 : Outro (kick + dub pulse)
+
+      const hasKick = (bar >= 8 && bar < 32) || (bar >= 44 && bar < 64);
+      const hasOpenHat = (bar >= 16 && bar < 32) || (bar >= 44 && bar < 56);
+      const hasClosedHat = (bar >= 16 && bar < 32) || (bar >= 44 && bar < 60);
+      const hasClap = (bar >= 24 && bar < 32) || (bar >= 44 && bar < 56);
+      const hasDub = (bar < 32) || (bar >= 32 && bar < 40) || (bar >= 56);
+      const hasPad = (bar >= 32 && bar < 44);
+      const isBuild = (bar >= 40 && bar < 44);
+      const hasAcid = (bar >= 44 && bar < 56);
+
+      let sL = 0;
+      let sR = 0;
+
+      // 1. 909-style Punchy Techno Kick + Sub Rumble
+      if (hasKick) {
+        // Exponential pitch envelope 175 Hz -> 46 Hz
+        const freq = 46 + 130 * Math.exp(-tInBeat * 42);
+        const kickPhase = 2 * Math.PI * (46 * tInBeat + (130 / 42) * (1 - Math.exp(-tInBeat * 42)));
+        const ampEnv = Math.exp(-tInBeat * 9.5) * Math.min(1, tInBeat * 600);
+        const click = Math.exp(-tInBeat * 220) * 0.35;
+        let kick = Math.tanh((Math.sin(kickPhase) + click) * 1.65) * ampEnv * 0.62;
+
+        // Subtle offbeat Berghain sub-rumble
+        const rumbleEnv = Math.sin(Math.PI * Math.min(1, tInBeat / beatDur));
+        const rumble = Math.sin(2 * Math.PI * 52 * t + Math.sin(2 * Math.PI * 26 * t) * 0.5) * rumbleEnv * 0.14;
+        kick += rumble;
+        sL += kick;
+        sR += kick;
+      }
+
+      // 2. Crisp 909 Open & Closed Hi-Hats
+      if (hasOpenHat && (step === 2 || step === 6 || step === 10 || step === 14)) {
+        const env = Math.exp(-tInStep * 18) * Math.min(1, tInStep * 800);
+        const n = (rand() - rand() * 0.5) * env * 0.17;
+        sL += n * 0.92;
+        sR += n * 1.08;
+      }
+      if (hasClosedHat) {
+        const accent = step % 2 === 0 ? 0.085 : 0.048;
+        const env = Math.exp(-tInStep * 55);
+        const n = rand() * env * accent;
+        sL += n * 1.05;
+        sR += n * 0.95;
+      }
+
+      // 3. Industrial Clap on beats 2 & 4 (steps 4 & 12)
+      if (hasClap && (step === 4 || step === 12)) {
+        const env = Math.exp(-tInStep * 22) * (1 + 0.5 * Math.exp(-Math.abs(tInStep - 0.012) * 300));
+        const cl = rand() * env * 0.16;
+        sL += cl * 0.96;
+        sR += cl * 1.04;
+      }
+
+      // 4. Hypnotic Dub Techno Minor Chord Stab + Stereo Tape Delay
+      let dubDry = 0;
+      if (hasDub && stabSteps.includes(step) && (bar % 2 === 0 || step === 0)) {
+        const env = Math.exp(-tInStep * 14) * Math.min(1, tInStep * 250);
+        dubPhase1 += (2 * Math.PI * 174.61) / SR; // F3
+        dubPhase2 += (2 * Math.PI * 207.65) / SR; // Ab3
+        dubPhase3 += (2 * Math.PI * 261.63) / SR; // C4
+        const chord = (Math.sin(dubPhase1) + 0.8 * Math.sin(dubPhase2) + 0.7 * Math.sin(dubPhase3)) * 0.13;
+        dubDry = Math.tanh(chord * 1.8) * env;
+      }
+      const dOutL = delayL[delayPtr];
+      const dOutR = delayR[delayPtr];
+      delayL[delayPtr] = dubDry + dOutR * 0.48;
+      delayR[delayPtr] = dubDry * 0.8 + dOutL * 0.45;
+      delayPtr = (delayPtr + 1) % delayLen;
+      sL += dubDry + dOutL * 0.55;
+      sR += dubDry + dOutR * 0.55;
+
+      // 5. Breakdown Atmospheric Pad
+      if (hasPad) {
+        const padProg = Math.min(1, (barFloat - 32) / 2);
+        const padFade = bar >= 43 ? Math.max(0, 44 - barFloat) : 1;
+        padPhase1 += (2 * Math.PI * 174.61) / SR;
+        padPhase2 += (2 * Math.PI * 207.9) / SR;
+        padPhase3 += (2 * Math.PI * 311.13) / SR;
+        const lfo = 0.65 + 0.35 * Math.sin(2 * Math.PI * 0.25 * t);
+        const pad = (Math.sin(padPhase1) + Math.sin(padPhase2) + 0.7 * Math.sin(padPhase3)) * 0.11 * lfo * padProg * padFade;
+        sL += pad * 1.1;
+        sR += pad * 0.9;
+      }
+
+      // 6. Tension Build (bars 40..43): accelerating snare roll + rising noise sweep
+      if (isBuild) {
+        const buildProg = (barFloat - 40) / 4; // 0 -> 1
+        const subDiv = buildProg < 0.5 ? 2 : buildProg < 0.8 ? 4 : 8;
+        const rollT = (tInBeat * subDiv) % beatDur;
+        const rollEnv = Math.exp(-rollT * 36) * (0.06 + 0.22 * buildProg);
+        const riser = rand() * (0.02 + 0.14 * buildProg * buildProg);
+        sL += rand() * rollEnv + riser;
+        sR += rand() * rollEnv + riser;
+      }
+
+      // 7. Acid 303-Style 16th Sequence on Main Drop (bars 44..55)
+      if (hasAcid) {
+        const noteHz = acidNotes[step] * 2;
+        acidPhase = (acidPhase + noteHz / SR) % 1;
+        const saw = acidPhase * 2 - 1;
+        const filtEnv = 0.08 + 0.42 * Math.exp(-tInStep * 18) * (0.7 + 0.3 * Math.sin(barFloat * 0.5));
+        acidLp += filtEnv * (saw - acidLp);
+        const acEnv = Math.exp(-tInStep * 12) * Math.min(1, tInStep * 500);
+        const acid = Math.tanh(acidLp * 2.6) * acEnv * 0.22;
+        sL += acid * 0.92;
+        sR += acid * 1.08;
+      }
+
+      // Soft club bus limiter
+      L[i] = Math.tanh(sL * 0.95);
+      R[i] = Math.tanh(sR * 0.95);
+    }
+
+    const blob = OctaSlice.wav.encodePcmWav([L, R], SR, 16);
+    const filename = `Berlin_Warehouse_${tempo}BPM_Demo.wav`;
+    const file = new File([blob], filename, { type: 'audio/wav' });
+    return { file, sampleRate: SR, channels: 2, totalFrames, channelData: [L, R], bpm: tempo };
+  }
+
+  function uid() {
+    return 'sl_' + Math.random().toString(36).slice(2, 9);
+  }
+
+  OctaSlice.dsp = {
+    HOP_SIZE,
+    extractFeatures,
+    estimateBpm,
+    alignBeatGrid,
+    computeBarFeatures,
+    scoreLoopCandidate,
+    snapZeroCrossing,
+    generateSlices,
+    analyzeTrack,
+    resliceTrack,
+    generateDemoTechnoTrack,
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

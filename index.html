@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OctaSlice — Octatrack Pre-Sliced Track Builder</title>
+  <!-- Crisp bitmap pixel font matching Elektron's "digi one v2" paired with Swiss Neo-Grotesque -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Silkscreen:wght@400;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP BAR — Authentic elektron.se architectural header -->
+    <header class="topbar">
+      <div class="brand">
+        <!-- Custom pixel-dithered geometric mark inspired by Elektron's icon language -->
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" shape-rendering="crispEdges" aria-hidden="true">
+          <!-- subtle pixel dither halo -->
+          <rect x="2" y="18" width="2" height="2" fill="#444444"/>
+          <rect x="6" y="18" width="2" height="2" fill="#444444"/>
+          <rect x="4" y="20" width="2" height="2" fill="#444444"/>
+          <rect x="18" y="2" width="2" height="2" fill="#444444"/>
+          <rect x="20" y="4" width="2" height="2" fill="#444444"/>
+          <!-- sharp geometric frame + inner diagonal step -->
+          <path d="M3 3H21V21H3V3ZM5 5V19H19V5H5Z" fill="#EEEEF2"/>
+          <rect x="8" y="8" width="8" height="2" fill="#EEEEF2"/>
+          <rect x="12" y="10" width="2" height="2" fill="#EEEEF2"/>
+          <rect x="10" y="12" width="2" height="2" fill="#EEEEF2"/>
+          <rect x="8" y="14" width="8" height="2" fill="#EEEEF2"/>
+        </svg>
+        <div class="brand-copy">
+          <span class="brand-title">OctaSlice</span>
+          <span class="brand-sub">/ DPS-1 TRACK SLICER</span>
+        </div>
+      </div>
+
+      <div class="transport-group">
+        <button id="btnPlayToggle" class="btn-outline" disabled title="Play / Stop Selected Slice (Space)">▶ PLAY</button>
+        <div class="btn-stepper">
+          <button id="btnPrevSlice" disabled title="Previous Slice ([)">◀</button>
+          <button id="btnNextSlice" disabled title="Next Slice (])">▶</button>
+        </div>
+        <button id="btnAuditionSeam" class="btn-outline" disabled title="Jump 1.6s before End to verify Loop wraparound (L)">↻ SEAM</button>
+        <button id="btnQuantLaunch" class="btn-outline btn-toggle active" title="Queue live slice switches on the next 1-Bar boundary (Octatrack QPL=16)">QUANT 1B</button>
+
+        <div class="lcd-status">
+          <span id="lcdLed" class="lcd-led"></span>
+          <span id="lcdText" class="lcd-text">READY / DROP WAV</span>
+        </div>
+      </div>
+
+      <div class="export-actions">
+        <button id="btnExportFolder" class="btn-outline hidden" disabled title="Write .wav + .ot directly to your Octatrack CF card or folder">TO FOLDER</button>
+        <button id="btnExportZip" class="btn-solid" disabled>EXPORT PACK (0)</button>
+      </div>
+    </header>
+
+    <!-- WORKSPACE -->
+    <div class="workspace">
+      <!-- LEFT SIDEBAR: TRACK CRATE ACCUMULATOR -->
+      <aside class="sidebar">
+        <div id="dropzone" class="dropzone" title="Click or drop WAV / audio files">
+          <svg class="drop-icon" width="28" height="20" viewBox="0 0 28 20" fill="none" shape-rendering="crispEdges" aria-hidden="true">
+            <rect x="2" y="16" width="24" height="2" fill="#444444"/>
+            <rect x="4" y="14" width="2" height="2" fill="#444444"/>
+            <rect x="22" y="14" width="2" height="2" fill="#444444"/>
+            <rect x="2" y="9" width="2" height="4" fill="#97979A"/>
+            <rect x="6" y="6" width="2" height="8" fill="#EEEEF2"/>
+            <rect x="10" y="3" width="2" height="12" fill="#EEEEF2"/>
+            <rect x="14" y="7" width="2" height="6" fill="#97979A"/>
+            <rect x="18" y="4" width="2" height="10" fill="#EEEEF2"/>
+            <rect x="22" y="8" width="2" height="5" fill="#97979A"/>
+          </svg>
+          <div class="dropzone-title">+ DROP WAV TRACKS</div>
+          <div class="dropzone-sub">Local in-browser · .wav + .ot</div>
+          <input id="fileInput" type="file" accept=".wav,.aif,.aiff,.flac,.mp3,audio/*" multiple class="hidden" />
+        </div>
+
+        <div class="crate-header">
+          <span id="crateCount" class="section-heading">Track crate <span class="pixel-count">/ 00</span></span>
+          <button id="btnAddDemoSidebar" class="btn-ghost btn-sm" title="Generate a multi-section techno demo track">+ DEMO</button>
+        </div>
+
+        <div id="trackList" class="track-list">
+          <div class="track-list-empty">
+            No tracks loaded yet.<br />
+            Drop techno WAV files above to auto-slice into seamless Octatrack loops.
+          </div>
+        </div>
+
+        <!-- GLOBAL EXPORT SETTINGS -->
+        <div class="export-settings">
+          <div class="elektron-rule" aria-hidden="true">
+            <span class="r-long"></span><span class="r-mid"></span><span class="r-short"></span>
+          </div>
+          <div class="settings-title">
+            <span>Export pack</span>
+            <button id="btnApplyAttrsAll" class="btn-ghost btn-sm" disabled title="Apply active track's .ot attributes to all tracks">APPLY .OT ALL</button>
+          </div>
+          <div class="setting-row">
+            <span>WAV format</span>
+            <select id="exportWavMode">
+              <option value="auto">Auto (Keep 44.1k PCM)</option>
+              <option value="pcm16">Force 44.1kHz 16-bit</option>
+              <option value="pcm24">Force 44.1kHz 24-bit</option>
+              <option value="ot_only">.ot Sidecars Only</option>
+            </select>
+          </div>
+          <label class="checkbox-row">
+            <input id="exportPrefixSlots" type="checkbox" checked />
+            <span>Prefix slot numbers (01_, 02_…)</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="exportIncludeNotes" type="checkbox" checked />
+            <span>Include SETLIST_SLICES.txt</span>
+          </label>
+        </div>
+      </aside>
+
+      <!-- MAIN EDITOR PANE -->
+      <main class="editor-pane">
+        <!-- EMPTY STAGE — Scandinavian editorial hero matching elektron.se -->
+        <section id="emptyStage" class="empty-stage">
+          <div class="empty-card">
+            <div class="empty-top-row">
+              <span class="pixel-index">/ 01</span>
+              <span class="pixel-chip">OCTATRACK DPS-1 · 832B .OT</span>
+            </div>
+            <h1>Pre-sliced techno tracks for live Octatrack performance.</h1>
+            <p>
+              Drop WAV compositions directly in the browser. OctaSlice detects tempo, locks the 4/4 bar grid,
+              segments structural phases, and places click-free <strong>Start → Loop → End</strong> markers
+              so each slice plays into a seamless loop you can progress live.
+            </p>
+            <div class="empty-cta-row">
+              <button id="btnHeroBrowse" class="btn-solid">CHOOSE WAV TRACKS</button>
+              <button id="btnHeroDemo" class="btn-outline">GENERATE 130 BPM DEMO</button>
+            </div>
+            <div class="elektron-rule" style="margin:26px 0 18px;" aria-hidden="true">
+              <span class="r-long"></span><span class="r-mid"></span><span class="r-short"></span>
+            </div>
+            <div class="workflow-steps">
+              <div>
+                <div class="wf-step-num">/ 01 ANALYZE</div>
+                <div class="wf-step-text">3-band DSP locks tempo, finds breakdowns &amp; drops, and scores loop continuity.</div>
+              </div>
+              <div>
+                <div class="wf-step-num">/ 02 PERFORM</div>
+                <div class="wf-step-text">Audition <code>Start → Loop → End</code> with 1-bar quantized live slice switching.</div>
+              </div>
+              <div>
+                <div class="wf-step-num">/ 03 EXPORT</div>
+                <div class="wf-step-text">Accumulate tracks and export 44.1 kHz WAV + checksum-verified <code>.ot</code> files.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ACTIVE TRACK WORKSPACE -->
+        <div id="editorWorkspace" class="hidden editor-workspace">
+          <!-- TRACK TOOLBAR -->
+          <div class="track-toolbar">
+            <div class="toolbar-cluster">
+              <span class="field-label">Track</span>
+              <input id="inputTrackName" class="track-name-input" type="text" title="Sanitized filename for Octatrack CF card" />
+
+              <span class="divider-v"></span>
+
+              <span class="field-label">BPM</span>
+              <div class="bpm-stepper">
+                <button id="btnBpmHalf" class="btn-step" title="Halve BPM">÷2</button>
+                <input id="inputBpm" class="bpm-input" type="number" step="0.1" min="60" max="220" />
+                <button id="btnBpmDouble" class="btn-step" title="Double BPM">×2</button>
+              </div>
+              <div class="btn-stepper">
+                <button id="btnGridBack" class="btn-sm" title="Shift beat grid -1 beat">◀ 1B</button>
+                <button id="btnGridFwd" class="btn-sm" title="Shift beat grid +1 beat">1B ▶</button>
+              </div>
+
+              <span class="divider-v"></span>
+
+              <span class="field-label">Mode</span>
+              <select id="selectStrategy" title="Auto-slicing strategy">
+                <option value="progression">Full Track 100% (Contiguous)</option>
+                <option value="dense">Dense 100% (Contiguous)</option>
+                <option value="loops">Pure Loops Only (S = L)</option>
+              </select>
+
+              <button id="btnReanalyze" class="btn-outline btn-sm">↻ RE-SLICE</button>
+              <button id="btnDownloadSingleOt" class="btn-outline btn-sm" title="Download only this track's .ot file">↓ .OT</button>
+            </div>
+
+            <div class="toolbar-cluster slicing-controls-row">
+              <span class="field-label">Min loop</span>
+              <select id="selectMinLoopBars" title="Guaranteed minimum length of each slice's Loop -> End region">
+                <option value="2">2 Bars</option>
+                <option value="4" selected>4 Bars</option>
+                <option value="8">8 Bars</option>
+                <option value="16">16 Bars</option>
+              </select>
+
+              <span class="field-label">Span</span>
+              <select id="selectLoopSpan" title="Whether loops stay exact Min Loop or grow up to 2x / 16B">
+                <option value="auto" selected>Auto (Min–2×)</option>
+                <option value="exact">Exact Min</option>
+                <option value="wide">Up to 16B</option>
+              </select>
+
+              <span class="divider-v"></span>
+
+              <span class="field-label" title="Lower = only major drops &amp; breakdowns; Higher = catch subtle percussion/synth changes">Sensitivity</span>
+              <div class="sens-control">
+                <input id="inputSensitivity" class="elektron-slider" type="range" min="10" max="100" step="5" value="50" />
+                <span id="valSensitivity" class="sens-val">50%</span>
+              </div>
+
+              <span class="divider-v"></span>
+
+              <span class="field-label" title="Filter out slices whose loop sounds too similar to other slices">Distinct</span>
+              <select id="selectDistinctMode" title="Deduplicate similar slices">
+                <option value="adjacent" selected>Skip Similar</option>
+                <option value="unique">Unique Only</option>
+                <option value="off">Off (All)</option>
+              </select>
+
+              <span class="field-label">Max</span>
+              <select id="selectTargetSlices" title="Auto or explicit target slice count">
+                <option value="0">Auto</option>
+                <option value="6">6</option>
+                <option value="8">8</option>
+                <option value="12">12</option>
+                <option value="16">16</option>
+                <option value="24">24</option>
+                <option value="32">32</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- WAVEFORM VIEW — Crisp 2px white-framed pixelated Elektron Audio Editor -->
+          <section class="waveform-section">
+            <div class="oled-bezel">
+              <div class="oled-header-strip">
+                <span id="oledHeaderLeft">AED / SLICE MATRIX · 100% COVERED</span>
+                <span>S START · L LOOP · E END</span>
+              </div>
+              <div class="overview-wrap">
+                <canvas id="overviewCanvas"></canvas>
+              </div>
+              <div class="main-wave-wrap">
+                <canvas id="mainCanvas"></canvas>
+              </div>
+            </div>
+            <div class="wave-controls">
+              <div class="toolbar-cluster">
+                <div class="btn-stepper">
+                  <button id="btnZoomOut" class="btn-sm">−</button>
+                  <button id="btnZoomIn" class="btn-sm">+</button>
+                </div>
+                <button id="btnZoomFit" class="btn-sm">FIT</button>
+                <button id="btnZoomSlice" class="btn-sm">ZOOM SLICE</button>
+                <span class="divider-v"></span>
+                <span class="field-label">Snap</span>
+                <select id="selectSnap">
+                  <option value="bar">1 Bar</option>
+                  <option value="beat">1 Beat</option>
+                  <option value="free">Free (0-Cross)</option>
+                </select>
+                <button id="btnAddSlice" class="btn-sm">+ SLICE</button>
+              </div>
+              <div class="wave-hint">
+                Drag <strong>S / L / E</strong> · <strong>Shift</strong> free snap · Wheel zoom · Keys <strong>1–0</strong> trigger · <strong>Space</strong> play
+              </div>
+            </div>
+          </section>
+
+          <!-- BOTTOM SPLIT DECK -->
+          <div class="bottom-deck">
+            <!-- LEFT: ARCHITECTURAL SLICE TRIGS -->
+            <section class="pads-panel">
+              <div class="panel-header">
+                <span id="padsHeaderTitle" class="section-heading">Slice triggers <span class="pixel-count">/ 00</span></span>
+                <span class="panel-sub-note">Click or press 1–0 to progress live</span>
+              </div>
+              <div id="padsGrid" class="pads-grid"></div>
+            </section>
+
+            <!-- RIGHT: SELECTED SLICE INSPECTOR & .OT ATTRIBUTES -->
+            <section class="inspector-panel">
+              <div class="panel-header">
+                <span id="inspHeaderTitle" class="section-heading">Slice inspector</span>
+                <div class="toolbar-cluster">
+                  <button id="btnInspectorAudition" class="btn-outline btn-sm">↻ SEAM</button>
+                  <button id="btnDeleteSlice" class="btn-ghost btn-sm">DELETE</button>
+                </div>
+              </div>
+
+              <div class="inspector-body">
+                <div class="insp-title-row">
+                  <input id="inputSliceLabel" class="insp-label-input" type="text" placeholder="Section label…" />
+                  <span id="sliceQualityBadge" class="quality-badge">95% LOOP</span>
+                </div>
+
+                <!-- START / LOOP / END READOUTS -->
+                <div class="param-grid">
+                  <div class="param-box start-box">
+                    <div class="param-head"><span>S / START</span><span id="valStartBar">B1</span></div>
+                    <div id="valStartTime" class="param-val">00:00.00</div>
+                    <div id="valStartFrame" class="param-sub">0 frm</div>
+                  </div>
+                  <div class="param-box loop-box">
+                    <div class="param-head"><span>L / LOOP</span><span id="valLoopBar">B5</span></div>
+                    <div id="valLoopTime" class="param-val">00:07.38</div>
+                    <div id="valLoopFrame" class="param-sub">325,661 frm</div>
+                  </div>
+                  <div class="param-box end-box">
+                    <div class="param-head"><span>E / END</span><span id="valEndBar">B9</span></div>
+                    <div id="valEndTime" class="param-val">00:14.77</div>
+                    <div id="valEndFrame" class="param-sub">651,323 frm</div>
+                  </div>
+                </div>
+
+                <!-- QUICK MUSICAL NUDGES -->
+                <div class="nudge-group">
+                  <div class="nudge-row">
+                    <span class="nudge-label">Start</span>
+                    <div class="nudge-btns">
+                      <button class="btn-sm" data-nudge="start:-4">-4B</button>
+                      <button class="btn-sm" data-nudge="start:-1">-1B</button>
+                      <button class="btn-sm" data-nudge="start:1">+1B</button>
+                      <button class="btn-sm" data-nudge="start:4">+4B</button>
+                      <button class="btn-sm" id="btnStartEqLoop">S = L</button>
+                    </div>
+                  </div>
+                  <div class="nudge-row">
+                    <span class="nudge-label">Loop pt</span>
+                    <div class="nudge-btns">
+                      <button class="btn-sm" data-nudge="loop:-4">-4B</button>
+                      <button class="btn-sm" data-nudge="loop:-1">-1B</button>
+                      <button class="btn-sm" data-nudge="loop:1">+1B</button>
+                      <button class="btn-sm" data-nudge="loop:4">+4B</button>
+                      <button class="btn-sm btn-toggle-cyan active" id="btnSliceLoopToggle">LOOP ON</button>
+                    </div>
+                  </div>
+                  <div class="nudge-row">
+                    <span class="nudge-label">Loop len</span>
+                    <div class="nudge-btns">
+                      <button class="btn-sm" data-looplen="half">×½</button>
+                      <button class="btn-sm" data-looplen="double">×2</button>
+                      <button class="btn-sm" data-looplen="2">2B</button>
+                      <button class="btn-sm" data-looplen="4">4B</button>
+                      <button class="btn-sm" data-looplen="8">8B</button>
+                      <button class="btn-sm" data-nudge="shift:-1">◀ SHIFT</button>
+                      <button class="btn-sm" data-nudge="shift:1">SHIFT ▶</button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- OCTATRACK .OT ATTRIBUTES -->
+                <div class="ot-attrs-box">
+                  <div class="settings-title">
+                    <span>Sample attributes (.ot)</span>
+                    <span id="otWavCompatBadge" class="pill ok">44.1KHZ 16-BIT ✓</span>
+                  </div>
+                  <div class="ot-attrs-grid">
+                    <div class="ot-field">
+                      <span class="field-label">Timestretch</span>
+                      <select id="otStretch">
+                        <option value="0">Off (Club / Zero Drift)</option>
+                        <option value="2">Normal</option>
+                        <option value="3">Beat</option>
+                      </select>
+                    </div>
+                    <div class="ot-field">
+                      <span class="field-label">Loop mode</span>
+                      <select id="otLoop">
+                        <option value="1">Normal (L → E Loop)</option>
+                        <option value="0">Off</option>
+                        <option value="2">Ping-Pong</option>
+                      </select>
+                    </div>
+                    <div class="ot-field">
+                      <span class="field-label">Gain</span>
+                      <select id="otGain">
+                        <option value="0">0.0 dB (Unity)</option>
+                        <option value="6">+6.0 dB</option>
+                        <option value="12">+12.0 dB (OT Match)</option>
+                        <option value="-6">-6.0 dB</option>
+                        <option value="-12">-12.0 dB</option>
+                      </select>
+                    </div>
+                    <div class="ot-field">
+                      <span class="field-label">Trig quantize</span>
+                      <select id="otQuantize"></select>
+                    </div>
+                  </div>
+                  <div class="ot-footer-status">
+                    <span id="otMetaSummary">832 B · DPS1 SMPA V2</span>
+                    <span id="otChecksumBadge" class="ot-checksum">CHK 0X0000 ✓</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- FULL-WINDOW DRAG OVERLAY -->
+  <div id="globalDropOverlay" class="global-drop-overlay">
+    <div class="global-drop-box">
+      <div class="drop-overlay-title">DROP WAV TRACKS TO ADD TO CRATE</div>
+      <div class="drop-overlay-sub">Auto-detects tempo, 4/4 grid &amp; seamless Start → Loop → End Octatrack slices</div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="toast"></div>
+
+  <!-- MODULES -->
+  <script src="js/wav.js"></script>
+  <script src="js/ot.js"></script>
+  <script src="js/zip.js"></script>
+  <script src="js/dsp.js"></script>
+  <script src="js/audio-engine.js"></script>
+  <script src="js/waveform.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
