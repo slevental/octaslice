@@ -46,6 +46,8 @@
         <button id="btnQuantLaunch" class="btn-outline btn-toggle active" title="Queue live slice switches on the next 1-Bar boundary (Octatrack QPL=16)">QUANT 1B</button>
 
         <div class="lcd-status">
+          <canvas id="pixelOledMini" class="pixel-oled-mini" width="56" height="20" aria-hidden="true"></canvas>
+          <span class="lcd-sep"></span>
           <span id="lcdLed" class="lcd-led"></span>
           <span id="lcdText" class="lcd-text">READY / DROP WAV</span>
         </div>
@@ -62,17 +64,7 @@
       <!-- LEFT SIDEBAR: TRACK CRATE ACCUMULATOR -->
       <aside class="sidebar">
         <div id="dropzone" class="dropzone" title="Click or drop WAV / audio files">
-          <svg class="drop-icon" width="28" height="20" viewBox="0 0 28 20" fill="none" shape-rendering="crispEdges" aria-hidden="true">
-            <rect x="2" y="16" width="24" height="2" fill="#444444"/>
-            <rect x="4" y="14" width="2" height="2" fill="#444444"/>
-            <rect x="22" y="14" width="2" height="2" fill="#444444"/>
-            <rect x="2" y="9" width="2" height="4" fill="#97979A"/>
-            <rect x="6" y="6" width="2" height="8" fill="#EEEEF2"/>
-            <rect x="10" y="3" width="2" height="12" fill="#EEEEF2"/>
-            <rect x="14" y="7" width="2" height="6" fill="#97979A"/>
-            <rect x="18" y="4" width="2" height="10" fill="#EEEEF2"/>
-            <rect x="22" y="8" width="2" height="5" fill="#97979A"/>
-          </svg>
+          <canvas id="dropOledCanvas" class="drop-oled-canvas" width="44" height="18" aria-hidden="true"></canvas>
           <div class="dropzone-title">+ DROP WAV TRACKS</div>
           <div class="dropzone-sub">Local in-browser · .wav + .ot</div>
           <input id="fileInput" type="file" accept=".wav,.aif,.aiff,.flac,.mp3,audio/*" multiple class="hidden" />
@@ -127,6 +119,9 @@
             <div class="empty-top-row">
               <span class="pixel-index">/ 01</span>
               <span class="pixel-chip">OCTATRACK DPS-1 · 832B .OT</span>
+            </div>
+            <div class="hero-oled-frame">
+              <canvas id="heroOledCanvas" class="hero-oled-canvas" width="176" height="46" aria-hidden="true"></canvas>
             </div>
             <h1>Pre-sliced techno tracks for live Octatrack performance.</h1>
             <p>
@@ -302,6 +297,11 @@
                   <span id="sliceQualityBadge" class="quality-badge">95% LOOP</span>
                 </div>
 
+                <!-- LIVE DIGITAKT-STYLE 1-BIT S -> L <-> E SCHEMATIC -->
+                <div class="slice-oled-wrap">
+                  <canvas id="sliceOledCanvas" class="slice-oled-canvas" width="176" height="26" aria-hidden="true"></canvas>
+                </div>
+
                 <!-- START / LOOP / END READOUTS -->
                 <div class="param-grid">
                   <div class="param-box start-box">
@@ -426,6 +426,7 @@
   <script src="js/dsp.js"></script>
   <script src="js/audio-engine.js"></script>
   <script src="js/waveform.js"></script>
+  <script src="js/pixel-anim.js"></script>
   <script src="js/app.js"></script>
 </body>
 </html>

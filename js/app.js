@@ -18,6 +18,7 @@
 
   const engine = new OctaSlice.audio.SliceAudioEngine();
   let waveView = null;
+  let pixelOled = null;
   let toastTimer = null;
   let rafId = null;
 
@@ -67,6 +68,15 @@
     // Show "Export to Folder" button if browser supports File System Access API (Chrome/Edge)
     if (typeof global.showDirectoryPicker === 'function') {
       $('btnExportFolder').classList.remove('hidden');
+    }
+
+    if (OctaSlice.pixelAnim) {
+      pixelOled = new OctaSlice.pixelAnim.PixelOledController({
+        heroCanvas: $('heroOledCanvas'),
+        miniCanvas: $('pixelOledMini'),
+        sliceCanvas: $('sliceOledCanvas'),
+        dropCanvas: $('dropOledCanvas'),
+      });
     }
 
     bindUiEvents();
@@ -823,9 +833,18 @@
   function startAnimationLoop() {
     let lastPadPhase = '';
 
-    function tick() {
+    function tick(nowMs) {
       const track = getActiveTrack();
       const info = engine.getPlayheadInfo();
+
+      if (pixelOled) {
+        pixelOled.render(nowMs || performance.now(), {
+          track,
+          slice: track ? track.slices[state.selectedSliceIndex] : null,
+          playhead: info,
+          busy: state.busy,
+        });
+      }
 
       if (waveView && track) {
         waveView.setPlayhead(info);
@@ -898,6 +917,7 @@
       e.preventDefault();
       dragCounter++;
       overlay.classList.add('visible');
+      if (pixelOled) pixelOled.isDropHover = true;
     });
     window.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -905,12 +925,16 @@
     window.addEventListener('dragleave', (e) => {
       e.preventDefault();
       dragCounter = Math.max(0, dragCounter - 1);
-      if (dragCounter === 0) overlay.classList.remove('visible');
+      if (dragCounter === 0) {
+        overlay.classList.remove('visible');
+        if (pixelOled) pixelOled.isDropHover = false;
+      }
     });
     window.addEventListener('drop', (e) => {
       e.preventDefault();
       dragCounter = 0;
       overlay.classList.remove('visible');
+      if (pixelOled) pixelOled.isDropHover = false;
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
         handleFiles(e.dataTransfer.files);
       }

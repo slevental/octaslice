@@ -124,19 +124,35 @@ html, body {
   gap: 8px;
 }
 
-/* Crisp OLED status strip */
+/* Crisp OLED status strip with embedded 1-bit pixel scope */
 .lcd-status {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   background: var(--black);
   border: 1px solid var(--border);
-  padding: 6px 12px;
+  padding: 3px 10px 3px 6px;
   font-family: var(--font-pixel);
   font-size: 10px;
   letter-spacing: 0.04em;
-  min-width: 240px;
+  min-width: 288px;
   height: 32px;
+}
+
+.pixel-oled-mini {
+  width: 68px;
+  height: 24px;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  flex-shrink: 0;
+}
+
+.lcd-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border-dim);
+  flex-shrink: 0;
 }
 
 .lcd-led {
@@ -441,7 +457,20 @@ input[type="checkbox"]:focus-visible {
   color: var(--bg);
 }
 .dropzone:hover .dropzone-title,
-.dropzone.drag-over .dropzone-title {
+.dropzone.drag-over .drop-oled-canvas {
+  width: 66px;
+  height: 27px;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.dropzone:hover .drop-oled-canvas,
+.dropzone.drag-over .drop-oled-canvas {
+  filter: invert(1);
+}
+
+.dropzone-title {
   color: var(--bg);
 }
 .dropzone:hover .dropzone-sub,
@@ -451,6 +480,19 @@ input[type="checkbox"]:focus-visible {
 .dropzone:hover .drop-icon rect,
 .dropzone.drag-over .drop-icon rect {
   fill: var(--bg);
+}
+
+.drop-oled-canvas {
+  width: 66px;
+  height: 27px;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.dropzone:hover .drop-oled-canvas,
+.dropzone.drag-over .drop-oled-canvas {
+  filter: invert(1);
 }
 
 .dropzone-title {
@@ -707,6 +749,21 @@ input[type="checkbox"]:focus-visible {
   clip-path: var(--pixel-clip);
 }
 
+.hero-oled-frame {
+  border: 2px solid var(--ink);
+  background: var(--black);
+  padding: 6px;
+  margin-bottom: 20px;
+}
+
+.hero-oled-canvas {
+  width: 100%;
+  height: 132px;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
 .empty-card h1 {
   font-family: var(--font-display);
   margin: 0 0 14px;
@@ -903,7 +960,7 @@ input[type="checkbox"]:focus-visible {
 }
 
 .main-wave-wrap {
-  height: 182px;
+  height: 152px;
   width: 100%;
   position: relative;
 }
@@ -1133,10 +1190,10 @@ button.slice-pad.playing-loop:hover:not(:disabled) {
 }
 
 .inspector-body {
-  padding: 10px 16px;
+  padding: 9px 16px 10px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 7px;
 }
 
 .insp-title-row {
@@ -1174,6 +1231,20 @@ button.slice-pad.playing-loop:hover:not(:disabled) {
   color: var(--muted);
   border: 1px solid var(--border-hi);
   clip-path: none;
+}
+
+.slice-oled-wrap {
+  border: 1px solid var(--border-hi);
+  background: var(--black);
+  padding: 2px 4px;
+}
+
+.slice-oled-canvas {
+  width: 100%;
+  height: 30px;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
 }
 
 /* Monochrome OLED Parameter Readouts */
