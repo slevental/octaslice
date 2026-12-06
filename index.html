@@ -2,7 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#151515" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>OctaSlice — Octatrack Pre-Sliced Track Builder</title>
   <!-- Crisp bitmap pixel font matching Elektron's "digi one v2" paired with Swiss Neo-Grotesque -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -46,13 +49,13 @@
       </div>
 
       <div class="transport-group">
-        <button id="btnPlayToggle" class="btn-outline" disabled title="Play / Stop Selected Slice (Space)">▶ PLAY</button>
+        <button id="btnPlayToggle" class="btn-outline" disabled title="Play selected slice from Start and trap in Loop -> End (Space)">▶ PLAY</button>
         <div class="btn-stepper">
-          <button id="btnPrevSlice" disabled title="Previous Slice ([)">◀</button>
-          <button id="btnNextSlice" disabled title="Next Slice (])">▶</button>
+          <button id="btnPrevSlice" disabled title="Previous Slice ([)">◀ PREV</button>
+          <button id="btnNextSlice" disabled title="Next Slice (])">NEXT ▶</button>
         </div>
-        <button id="btnAuditionSeam" class="btn-outline" disabled title="Jump 1.6s before End to verify Loop wraparound (L)">↻ SEAM</button>
-        <button id="btnQuantLaunch" class="btn-outline btn-toggle active" title="Queue live slice switches on the next 1-Bar boundary (Octatrack QPL=16)">QUANT 1B</button>
+        <button id="btnExitLoop" class="btn-outline btn-toggle" disabled title="Finish current loop to End and continue naturally into the next slice (Enter / N)">EXIT LOOP ▶</button>
+        <button id="btnQuantLaunch" class="btn-outline btn-toggle active" title="Queue Prev/Next &amp; pad triggers on the next 1-Bar boundary (Octatrack QPL=16)">QUANT 1B</button>
 
         <div class="lcd-status">
           <canvas id="pixelOledMini" class="pixel-oled-mini" width="68" height="22" aria-hidden="true"></canvas>
@@ -63,6 +66,7 @@
       </div>
 
       <div class="export-actions">
+        <button id="btnMobileCrateToggle" class="btn-outline mobile-crate-btn" title="Show / hide Track Crate">CRATE (0) ▾</button>
         <button id="btnExportFolder" class="btn-outline hidden" disabled title="Write .wav + .ot directly to your Octatrack CF card or folder">TO FOLDER</button>
         <button id="btnExportZip" class="btn-solid" disabled>EXPORT PACK (0)</button>
       </div>
@@ -71,7 +75,7 @@
     <!-- WORKSPACE -->
     <div class="workspace">
       <!-- LEFT SIDEBAR: TRACK CRATE ACCUMULATOR -->
-      <aside class="sidebar">
+      <aside id="sidebarCrate" class="sidebar">
         <div id="dropzone" class="dropzone" title="Click or drop WAV / audio files">
           <canvas id="dropOledCanvas" class="drop-oled-canvas" width="52" height="20" aria-hidden="true"></canvas>
           <div class="dropzone-title">+ DROP WAV TRACKS</div>
@@ -274,7 +278,7 @@
                 <button id="btnAddSlice" class="btn-sm">+ SLICE</button>
               </div>
               <div class="wave-hint">
-                Drag <strong>S / L / E</strong> · <strong>Shift</strong> free snap · Wheel zoom · Keys <strong>1–0</strong> trigger · <strong>Space</strong> play
+                Drag <strong>S / L / E</strong> · <strong>Space</strong> play · <strong>[ ]</strong> prev/next · <strong>Enter</strong> exit loop · <strong>1–0</strong> pads
               </div>
             </div>
           </section>
@@ -295,7 +299,7 @@
               <div class="panel-header">
                 <span id="inspHeaderTitle" class="section-heading">Slice inspector</span>
                 <div class="toolbar-cluster">
-                  <button id="btnInspectorAudition" class="btn-outline btn-sm">↻ SEAM</button>
+                  <button id="btnInspectorAudition" class="btn-outline btn-sm" title="Jump 1.6s before End to hear the End -> Loop wraparound (L)">TEST WRAP</button>
                   <button id="btnDeleteSlice" class="btn-ghost btn-sm">DELETE</button>
                 </div>
               </div>

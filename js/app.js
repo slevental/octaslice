@@ -60,7 +60,13 @@
       },
     });
 
-    engine.onStateChange = () => {
+    engine.onStateChange = (st) => {
+      // Automatically follow selection when a natural loop breakout advances to the next slice!
+      if (st && st.playing && st.mode === 'slice' && st.sliceIndex >= 0 && st.sliceIndex !== state.selectedSliceIndex) {
+        state.selectedSliceIndex = st.sliceIndex;
+        if (waveView) waveView.setSelectedSlice(st.sliceIndex);
+        renderInspector();
+      }
       updateTransportUi();
       renderPads();
     };
@@ -691,6 +697,13 @@
         if (t.id !== state.activeTrackId) {
           selectTrack(t.id);
         }
+        // On mobile/tablet, auto-close crate drawer after choosing a track so waveform is immediately visible
+        if (global.innerWidth <= 900) {
+          $('sidebarCrate').classList.remove('mobile-open');
+          const mobBtn = $('btnMobileCrateToggle');
+          if (mobBtn) mobBtn.classList.remove('active');
+          updateExportButtons();
+        }
       });
 
       container.appendChild(card);
@@ -809,15 +822,23 @@
     const track = getActiveTrack();
     const hasTrack = !!track;
     const playing = engine.state.playing;
+    const exiting = !!engine.state.exitingLoop;
+    const nextIdx = engine.state.queuedSliceIndex;
 
     $('btnPlayToggle').disabled = !hasTrack;
     $('btnPrevSlice').disabled = !hasTrack;
     $('btnNextSlice').disabled = !hasTrack;
-    $('btnAuditionSeam').disabled = !hasTrack;
+    $('btnExitLoop').disabled = !hasTrack;
 
     $('btnPlayToggle').textContent = playing ? '■ STOP' : '▶ PLAY';
     $('btnPlayToggle').classList.toggle('btn-solid', playing);
     $('btnPlayToggle').classList.toggle('btn-outline', !playing);
+
+    $('btnExitLoop').classList.toggle('active', exiting);
+    $('btnExitLoop').textContent = exiting
+      ? (nextIdx >= 0 ? `EXIT → S${String(nextIdx + 1).padStart(2, '0')}` : 'EXIT → END')
+      : 'EXIT LOOP ▶';
+
     $('btnQuantLaunch').classList.toggle('active', engine.quantize1Bar);
     $('btnQuantLaunch').textContent = engine.quantize1Bar ? 'QUANT 1B' : 'DIRECT';
   }
@@ -828,6 +849,11 @@
     $('btnExportZip').textContent = n > 0 ? `Export Pack (${n})` : 'Export Pack (0)';
     $('btnExportFolder').disabled = n === 0 || state.busy;
     $('btnApplyAttrsAll').disabled = n < 2 || state.busy;
+    const mobBtn = $('btnMobileCrateToggle');
+    if (mobBtn) {
+      const open = $('sidebarCrate').classList.contains('mobile-open');
+      mobBtn.textContent = `CRATE (${n}) ${open ? '▴' : '▾'}`;
+    }
   }
 
   function startAnimationLoop() {
@@ -862,13 +888,15 @@
       } else if (info.playing) {
         const barNum = Math.max(1, Math.floor((info.frame - track.grid.gridOffsetFrames) / track.grid.barFrames) + 1);
         const beatNum = Math.max(1, Math.floor(((info.frame - track.grid.gridOffsetFrames) % track.grid.barFrames) / track.grid.beatFrames) + 1);
-        const phaseTag = info.queuedSliceIndex >= 0
+        const phaseTag = info.exitingLoop
+          ? (info.queuedSliceIndex >= 0 ? `EXIT → S${String(info.queuedSliceIndex + 1).padStart(2, '0')}` : 'EXIT → END')
+          : info.queuedSliceIndex >= 0
           ? `NEXT S${String(info.queuedSliceIndex + 1).padStart(2, '0')}`
           : info.inLoop
           ? `LOOP ×${info.loopCount}`
           : 'LEAD-IN';
 
-        led.className = 'lcd-led ' + (info.queuedSliceIndex >= 0 ? 'queued' : info.inLoop ? 'looping' : 'leadin');
+        led.className = 'lcd-led ' + (info.exitingLoop || info.queuedSliceIndex >= 0 ? 'queued' : info.inLoop ? 'looping' : 'leadin');
         const slTxt = info.sliceIndex >= 0 ? `S${String(info.sliceIndex + 1).padStart(2, '0')}` : 'FREE';
         txt.innerHTML = `<strong>${slTxt}</strong> · BAR ${String(barNum).padStart(3, '0')}.${beatNum} · <strong>${phaseTag}</strong>`;
 
@@ -951,12 +979,24 @@
     $('btnPrevSlice').addEventListener('click', () => stepSlice(-1));
     $('btnNextSlice').addEventListener('click', () => stepSlice(1));
 
+    const doExitLoop = () => {
+      const track = getActiveTrack();
+      if (!track) return;
+      if (!engine.state.playing || engine.state.mode !== 'slice') {
+        // If stopped, start playing selected slice and immediately arm natural breakout at End!
+        engine.triggerSlice(track, state.selectedSliceIndex, { immediate: true });
+      }
+      engine.exitLoopNaturally(track);
+      updateTransportUi();
+      renderPads();
+    };
+    $('btnExitLoop').addEventListener('click', doExitLoop);
+
     const doAuditionSeam = () => {
       const track = getActiveTrack();
       if (!track) return;
       engine.triggerSlice(track, state.selectedSliceIndex, { immediate: true, auditionSeam: true });
     };
-    $('btnAuditionSeam').addEventListener('click', doAuditionSeam);
     $('btnInspectorAudition').addEventListener('click', doAuditionSeam);
 
     $('btnQuantLaunch').addEventListener('click', () => {
@@ -1079,6 +1119,17 @@
       showToast(`Applied .ot attributes to all ${state.tracks.length} tracks`);
     });
 
+    // Mobile / iPad collapsible Track Crate toggle
+    const mobCrateBtn = $('btnMobileCrateToggle');
+    if (mobCrateBtn) {
+      mobCrateBtn.addEventListener('click', () => {
+        const sb = $('sidebarCrate');
+        const isOpen = sb.classList.toggle('mobile-open');
+        mobCrateBtn.classList.toggle('active', isOpen);
+        updateExportButtons();
+      });
+    }
+
     // Export actions
     $('btnExportZip').addEventListener('click', exportAllZip);
     $('btnExportFolder').addEventListener('click', exportAllToFolder);
@@ -1104,6 +1155,9 @@
       } else if (e.key === 'l' || e.key === 'L') {
         e.preventDefault();
         engine.triggerSlice(track, state.selectedSliceIndex, { immediate: true, auditionSeam: true });
+      } else if (e.key === 'Enter' || e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        doExitLoop();
       } else if (/^[0-9]$/.test(e.key)) {
         const idx = e.key === '0' ? 9 : parseInt(e.key, 10) - 1;
         if (idx < track.slices.length) {

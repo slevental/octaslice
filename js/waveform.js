@@ -364,39 +364,221 @@
 
       oc.addEventListener('mousedown', (e) => {
         if (!this.track) return;
-        const rect = oc.getBoundingClientRect();
-        const norm = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-        const span = this.viewEnd - this.viewStart;
-        if (span >= 0.999) {
-          const f = Math.round(norm * this.track.totalFrames);
-          for (let i = 0; i < this.track.slices.length; i++) {
-            if (f >= this.track.slices[i].start && f <= this.track.slices[i].end) {
+        this._startOverviewDrag(e.clientX);
+      });
+
+      // === TOUCH SUPPORT (iPad / iPhone / Touchscreens): drag S/L/E handles, 1-finger pan, 2-finger pinch zoom ===
+      let pinchState = null;
+
+      mc.addEventListener('touchstart', (e) => {
+        if (!this.track) return;
+        const rect = mc.getBoundingClientRect();
+
+        if (e.touches.length === 2) {
+          e.preventDefault();
+          this.drag = null;
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+          const midX = ((t0.clientX + t1.clientX) * 0.5) - rect.left;
+          const normCenter = this.viewStart + (midX / Math.max(1, rect.width)) * (this.viewEnd - this.viewStart);
+          pinchState = {
+            startDist: dist,
+            origStart: this.viewStart,
+            origEnd: this.viewEnd,
+            normCenter,
+          };
+          return;
+        }
+
+        if (e.touches.length !== 1) return;
+        pinchState = null;
+        const t = e.touches[0];
+        const x = t.clientX - rect.left;
+        const y = t.clientY - rect.top;
+        const w = rect.width;
+
+        if (y <= RULER_H + 4) {
+          e.preventDefault();
+          const f = this.xToFrame(x, w);
+          if (this.cb.onRulerClick) this.cb.onRulerClick(f);
+          return;
+        }
+
+        // Larger touch hit radius (22px) for easy finger dragging of S / L / E handles
+        const hit = this._hitTestHandle(x, y, w, rect.height, 22);
+        if (hit) {
+          e.preventDefault();
+          const s = this.track.slices[this.selectedSliceIndex];
+          this.drag = {
+            type: hit,
+            sliceIndex: this.selectedSliceIndex,
+            origStart: s.start,
+            origLoop: s.loop,
+            origEnd: s.end,
+            startX: x,
+            width: w,
+          };
+          return;
+        }
+
+        // Tap inside any slice selects it
+        const clickFrame = this.xToFrame(x, w);
+        for (let i = 0; i < this.track.slices.length; i++) {
+          const s = this.track.slices[i];
+          if (clickFrame >= s.start && clickFrame <= s.end) {
+            if (i !== this.selectedSliceIndex) {
               this.selectedSliceIndex = i;
               if (this.cb.onSelectSlice) this.cb.onSelectSlice(i, false);
               this.render();
-              break;
             }
+            break;
           }
+        }
+
+        if (this.viewEnd - this.viewStart < 0.999) {
+          e.preventDefault();
+          this.drag = {
+            type: 'pan',
+            startX: x,
+            width: w,
+            origViewStart: this.viewStart,
+            origViewEnd: this.viewEnd,
+          };
+        }
+      }, { passive: false });
+
+      mc.addEventListener('touchmove', (e) => {
+        if (!this.track) return;
+        const rect = mc.getBoundingClientRect();
+
+        if (e.touches.length === 2 && pinchState) {
+          e.preventDefault();
+          const t0 = e.touches[0], t1 = e.touches[1];
+          const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+          const ratio = pinchState.startDist / dist;
+          const origSpan = pinchState.origEnd - pinchState.origStart;
+          const newSpan = Math.max(0.0025, Math.min(1, origSpan * ratio));
+          const rel = (pinchState.normCenter - pinchState.origStart) / Math.max(1e-9, origSpan);
+          let ns = pinchState.normCenter - rel * newSpan;
+          let ne = ns + newSpan;
+          if (ns < 0) { ne -= ns; ns = 0; }
+          if (ne > 1) { ns = Math.max(0, ns - (ne - 1)); ne = 1; }
+          this.viewStart = ns;
+          this.viewEnd = ne;
+          this.render();
           return;
         }
+
+        if (!this.drag || e.touches.length !== 1) return;
+        e.preventDefault();
+        const t = e.touches[0];
+        const x = t.clientX - rect.left;
+
+        if (this.drag.type === 'pan') {
+          const dx = (x - this.drag.startX) / this.drag.width;
+          const span = this.drag.origViewEnd - this.drag.origViewStart;
+          let ns = this.drag.origViewStart - dx * span;
+          let ne = ns + span;
+          if (ns < 0) { ne -= ns; ns = 0; }
+          if (ne > 1) { ns = Math.max(0, ns - (ne - 1)); ne = 1; }
+          this.viewStart = ns;
+          this.viewEnd = ne;
+          this.render();
+          return;
+        }
+
+        const rawFrame = this.xToFrame(x, rect.width);
+        const snapped = this.snapFrame(rawFrame, false);
+        const s = this.track.slices[this.drag.sliceIndex];
+        if (!s) return;
+        const minGap = Math.round(this.track.sampleRate * 0.15);
+
+        if (this.drag.type === 'start') {
+          const maxStart = s.loopEnabled ? s.loop : s.end - minGap;
+          s.start = Math.max(0, Math.min(maxStart, snapped));
+        } else if (this.drag.type === 'loop') {
+          s.loop = Math.max(s.start, Math.min(s.end - minGap, snapped));
+          s.loopEnabled = true;
+        } else if (this.drag.type === 'end') {
+          const minEnd = (s.loopEnabled ? s.loop : s.start) + minGap;
+          s.end = Math.max(minEnd, Math.min(this.track.totalFrames, snapped));
+        }
+
+        if (this.cb.onSliceMutated) this.cb.onSliceMutated(this.drag.sliceIndex, false);
+        this.render();
+      }, { passive: false });
+
+      mc.addEventListener('touchend', () => {
+        pinchState = null;
+        if (this.drag) {
+          const wasSlice = ['start', 'loop', 'end'].includes(this.drag.type);
+          const idx = this.drag.sliceIndex;
+          this.drag = null;
+          if (wasSlice && this.cb.onSliceMutated) {
+            this.cb.onSliceMutated(idx, true);
+          }
+        }
+      });
+
+      oc.addEventListener('touchstart', (e) => {
+        if (!this.track || e.touches.length !== 1) return;
+        e.preventDefault();
+        this._startOverviewDrag(e.touches[0].clientX);
+      }, { passive: false });
+
+      oc.addEventListener('touchmove', (e) => {
+        if (!this.track || !this.drag || this.drag.type !== 'overviewPan' || e.touches.length !== 1) return;
+        e.preventDefault();
+        const oRect = oc.getBoundingClientRect();
+        const norm = Math.max(0, Math.min(1, (e.touches[0].clientX - oRect.left) / oRect.width));
+        const span = this.viewEnd - this.viewStart;
         let ns = norm - span * 0.5;
         let ne = ns + span;
         if (ns < 0) { ne -= ns; ns = 0; }
         if (ne > 1) { ns = Math.max(0, ns - (ne - 1)); ne = 1; }
         this.viewStart = ns;
         this.viewEnd = ne;
-        this.drag = { type: 'overviewPan' };
         this.render();
+      }, { passive: false });
+
+      oc.addEventListener('touchend', () => {
+        if (this.drag && this.drag.type === 'overviewPan') this.drag = null;
       });
     }
 
-    _hitTestHandle(x, y, width, height) {
+    _startOverviewDrag(clientX) {
+      const rect = this.overviewCanvas.getBoundingClientRect();
+      const norm = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const span = this.viewEnd - this.viewStart;
+      if (span >= 0.999) {
+        const f = Math.round(norm * this.track.totalFrames);
+        for (let i = 0; i < this.track.slices.length; i++) {
+          if (f >= this.track.slices[i].start && f <= this.track.slices[i].end) {
+            this.selectedSliceIndex = i;
+            if (this.cb.onSelectSlice) this.cb.onSelectSlice(i, false);
+            this.render();
+            break;
+          }
+        }
+        return;
+      }
+      let ns = norm - span * 0.5;
+      let ne = ns + span;
+      if (ns < 0) { ne -= ns; ns = 0; }
+      if (ne > 1) { ns = Math.max(0, ns - (ne - 1)); ne = 1; }
+      this.viewStart = ns;
+      this.viewEnd = ne;
+      this.drag = { type: 'overviewPan' };
+      this.render();
+    }
+
+    _hitTestHandle(x, y, width, height, customTol) {
       if (!this.track || !this.track.slices[this.selectedSliceIndex]) return null;
       const s = this.track.slices[this.selectedSliceIndex];
       const sx = this.frameToX(s.start, width);
       const lx = this.frameToX(s.loop, width);
       const ex = this.frameToX(s.end, width);
-      const tol = 11;
+      const tol = customTol || 11;
 
       if (s.loopEnabled && Math.abs(x - lx) <= tol && (Math.abs(sx - lx) > 4 || y > RULER_H + 26)) {
         return 'loop';

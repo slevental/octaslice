@@ -30,6 +30,7 @@
         mode: 'stopped', // 'stopped' | 'slice' | 'free'
         sliceIndex: -1,
         queuedSliceIndex: -1,
+        exitingLoop: false,
         startCtxTime: 0,
         startFrame: 0,
         loopFrame: 0,
@@ -43,6 +44,17 @@
       this.quantize1Bar = true;
       this.volume = 0.9;
       this.onStateChange = null;
+
+      // Unlock Web Audio immediately on first touch interaction (iOS / iPadOS Safari requirement)
+      if (typeof document !== 'undefined') {
+        const unlock = () => {
+          if (this.ctx && this.ctx.state === 'suspended') {
+            this.ctx.resume().catch(() => {});
+          }
+          document.removeEventListener('touchstart', unlock, true);
+        };
+        document.addEventListener('touchstart', unlock, true);
+      }
     }
 
     ensureContext() {
@@ -104,6 +116,7 @@
         this.queuedGain = null;
       }
       this.state.queuedSliceIndex = -1;
+      this.state.exitingLoop = false;
     }
 
     stop() {
@@ -126,7 +139,156 @@
       this.state.playing = false;
       this.state.mode = 'stopped';
       this.state.queuedSliceIndex = -1;
+      this.state.exitingLoop = false;
       this._emit();
+    }
+
+    /**
+     * Break out of the current loop naturally at `End` and flow seamlessly into the next slice!
+     * - If on slice i < N-1: finishes current loop iteration to slice[i].end, then hands off
+     *   seamlessly into slice[i+1].start (which plays its lead-in and traps in slice[i+1]'s loop).
+     * - If on the final slice: releases the loop so playback finishes naturally to the end of the track.
+     * - Calling again while already armed cancels the breakout and keeps looping.
+     */
+    exitLoopNaturally(track) {
+      if (!track || !track.slices.length) return;
+
+      // Toggle off if already armed
+      if (this.state.exitingLoop) {
+        this.clearQueued();
+        // Restore looping on active source if we had disabled it on the final slice
+        if (this.activeSource && this.state.mode === 'slice') {
+          const curSlice = track.slices[this.state.sliceIndex];
+          if (curSlice && track.ot.loop !== 0 && curSlice.loopEnabled !== false && curSlice.loop < curSlice.end) {
+            this.activeSource.loop = true;
+            this.state.loopEnabled = true;
+          }
+        }
+        this._emit();
+        return;
+      }
+
+      if (!this.state.playing || this.state.mode !== 'slice') {
+        return;
+      }
+
+      const curIdx = this.state.sliceIndex;
+      const curSlice = track.slices[curIdx];
+      if (!curSlice) return;
+
+      const ctx = this.ensureContext();
+      const sr = track.sampleRate;
+      const pos = this.getPlayheadInfo();
+      let framesToEnd = curSlice.end - pos.frame;
+
+      // If almost right on the boundary (<25ms), let it wrap one cycle cleanly to avoid scheduling in the past
+      if (framesToEnd < sr * 0.025) {
+        if (this.state.loopEnabled && curSlice.end > curSlice.loop) {
+          framesToEnd += (curSlice.end - curSlice.loop);
+        } else {
+          framesToEnd = sr * 0.025;
+        }
+      }
+
+      const nextIdx = curIdx + 1;
+
+      // Case 1: Already on the final slice -> release the loop trap so track plays out to the end!
+      if (nextIdx >= track.slices.length) {
+        this.clearQueued();
+        if (this.activeSource) {
+          this.activeSource.loop = false;
+        }
+        this.state.loopEnabled = false;
+        this.state.exitingLoop = true;
+        this.state.queuedSliceIndex = -1;
+        this._emit();
+        return;
+      }
+
+      // Case 2: Schedule sample-exact natural breakout at curSlice.end -> nextSlice.start!
+      const nextSlice = track.slices[nextIdx];
+      const buffer = this.loadTrackBuffer(track);
+      const nextLoopEnabled = track.ot.loop !== 0 && nextSlice.loopEnabled !== false && nextSlice.loop < nextSlice.end;
+      const waitSec = framesToEnd / sr;
+      const launchCtxTime = ctx.currentTime + waitSec;
+
+      this.clearQueued();
+      this.state.exitingLoop = true;
+      this.state.queuedSliceIndex = nextIdx;
+
+      const nextGain = ctx.createGain();
+      nextGain.gain.setValueAtTime(0.0001, Math.max(ctx.currentTime, launchCtxTime - 0.001));
+      nextGain.gain.linearRampToValueAtTime(1.0, launchCtxTime + 0.003);
+      nextGain.connect(this.masterGain);
+
+      const nextSrc = ctx.createBufferSource();
+      nextSrc.buffer = buffer;
+      if (nextLoopEnabled) {
+        nextSrc.loop = true;
+        nextSrc.loopStart = nextSlice.loop / sr;
+        nextSrc.loopEnd = nextSlice.end / sr;
+        nextSrc.start(launchCtxTime, nextSlice.start / sr);
+      } else {
+        nextSrc.loop = false;
+        const dur = Math.max(0.02, (nextSlice.end - nextSlice.start) / sr);
+        nextSrc.start(launchCtxTime, nextSlice.start / sr, dur);
+      }
+      nextSrc.connect(nextGain);
+
+      const oldSrc = this.activeSource;
+      const oldGain = this.activeGain;
+      if (oldGain) {
+        oldGain.gain.cancelScheduledValues(Math.max(ctx.currentTime, launchCtxTime - 0.004));
+        oldGain.gain.setValueAtTime(1.0, Math.max(ctx.currentTime, launchCtxTime - 0.003));
+        oldGain.gain.linearRampToValueAtTime(0.0, launchCtxTime + 0.002);
+      }
+      if (oldSrc) {
+        try { oldSrc.stop(launchCtxTime + 0.005); } catch (_) {}
+      }
+
+      this.queuedSource = nextSrc;
+      this.queuedGain = nextGain;
+      this._emit();
+
+      const barFrames = track.grid ? track.grid.barFrames : (60 * 4 * sr) / track.bpm;
+      const msWait = Math.max(5, Math.round(waitSec * 1000));
+      this.queuedTimer = setTimeout(() => {
+        this.queuedTimer = null;
+        if (this.queuedSource !== nextSrc) return;
+
+        this.activeSource = nextSrc;
+        this.activeGain = nextGain;
+        this.queuedSource = null;
+        this.queuedGain = null;
+
+        this.state = {
+          playing: true,
+          mode: 'slice',
+          sliceIndex: nextIdx,
+          queuedSliceIndex: -1,
+          exitingLoop: false,
+          startCtxTime: launchCtxTime,
+          startFrame: nextSlice.start,
+          loopFrame: nextSlice.loop,
+          endFrame: nextSlice.end,
+          loopEnabled: nextLoopEnabled,
+          sampleRate: sr,
+          barFrames,
+          gridOffsetFrames: track.grid ? track.grid.gridOffsetFrames : 0,
+        };
+
+        if (!nextLoopEnabled) {
+          nextSrc.onended = () => {
+            if (this.activeSource === nextSrc) {
+              this.state.playing = false;
+              this.state.mode = 'stopped';
+              this.state.exitingLoop = false;
+              this._emit();
+            }
+          };
+        }
+        this._emit();
+      }, msWait);
     }
 
     /**
@@ -232,6 +394,7 @@
           mode: 'slice',
           sliceIndex,
           queuedSliceIndex: -1,
+          exitingLoop: false,
           startCtxTime: launchCtxTime,
           startFrame: slice.start,
           loopFrame: slice.loop,
@@ -307,6 +470,7 @@
         mode: 'slice',
         sliceIndex,
         queuedSliceIndex: -1,
+        exitingLoop: false,
         startCtxTime: startWhen,
         startFrame: offsetFrame,
         loopFrame: slice.loop,
@@ -401,6 +565,7 @@
           loopCount: 0,
           sliceIndex: s.sliceIndex,
           queuedSliceIndex: s.queuedSliceIndex,
+          exitingLoop: false,
         };
       }
 
@@ -416,6 +581,7 @@
           loopCount: 0,
           sliceIndex: s.sliceIndex,
           queuedSliceIndex: s.queuedSliceIndex,
+          exitingLoop: s.exitingLoop,
         };
       }
 
@@ -427,6 +593,7 @@
           loopCount: rawFrame >= s.loopFrame ? 1 : 0,
           sliceIndex: s.sliceIndex,
           queuedSliceIndex: s.queuedSliceIndex,
+          exitingLoop: s.exitingLoop,
         };
       }
 
@@ -442,6 +609,7 @@
         loopCount: cycle,
         sliceIndex: s.sliceIndex,
         queuedSliceIndex: s.queuedSliceIndex,
+        exitingLoop: s.exitingLoop,
       };
     }
 
