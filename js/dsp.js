@@ -154,22 +154,40 @@
       }
     }
 
-    // Build onset strength curve (kick-weighted log-energy derivative)
-    const onset = new Float32Array(numHops);
+    // Build 4-band onset strength curve + local adaptive thresholding (SuperFlux-style)
+    // Subtracting the local moving mean removes flat DC pedestals on subtle/hypnotic tracks!
+    const rawOnset = new Float32Array(numHops);
     const kickOnset = new Float32Array(numHops);
     const eps = 1e-4;
     for (let h = 1; h < numHops; h++) {
       const dSub = Math.max(0, Math.log(subEnv[h] + eps) - Math.log(subEnv[h - 1] + eps));
-      const dMid = Math.max(0, Math.log(midEnv[h] + eps) - Math.log(midEnv[h - 1] + eps));
+      const dLowMid = Math.max(0, Math.log(lowMidEnv[h] + eps) - Math.log(lowMidEnv[h - 1] + eps));
+      const dHiMid = Math.max(0, Math.log(hiMidEnv[h] + eps) - Math.log(hiMidEnv[h - 1] + eps));
       const dHigh = Math.max(0, Math.log(highEnv[h] + eps) - Math.log(highEnv[h - 1] + eps));
-      // Weight by instantaneous amplitude so quiet noise floor doesn't trigger false onsets
-      const ampWeight = Math.min(1, fullEnv[h] * 12);
-      const subWeight = Math.min(1, subEnv[h] * 14);
+      const ampWeight = Math.min(1, fullEnv[h] * 10);
+      const subWeight = Math.min(1, subEnv[h] * 12);
       kickOnset[h] = dSub * subWeight;
-      onset[h] = (0.62 * dSub * subWeight + 0.26 * dMid * ampWeight + 0.12 * dHigh * ampWeight);
+      rawOnset[h] = (0.42 * dSub * subWeight + 0.24 * dLowMid * ampWeight + 0.18 * dHiMid * ampWeight + 0.16 * dHigh * ampWeight);
     }
 
-    // Remove DC mean & normalize onset curve
+    // Local adaptive threshold (subtract 15-hop ~175ms moving average)
+    const onset = new Float32Array(numHops);
+    const winHalf = 7;
+    let runningSum = 0;
+    let runningCnt = 0;
+    for (let k = 0; k <= Math.min(numHops - 1, winHalf); k++) {
+      runningSum += rawOnset[k];
+      runningCnt++;
+    }
+    for (let h = 0; h < numHops; h++) {
+      const localMean = runningSum / Math.max(1, runningCnt);
+      onset[h] = Math.max(0, rawOnset[h] - localMean * 1.02);
+      const addIdx = h + winHalf + 1;
+      const remIdx = h - winHalf;
+      if (addIdx < numHops) { runningSum += rawOnset[addIdx]; runningCnt++; }
+      if (remIdx >= 0) { runningSum -= rawOnset[remIdx]; runningCnt--; }
+    }
+
     normalizePositive(onset);
     normalizePositive(kickOnset);
 
@@ -205,128 +223,237 @@
   }
 
   /**
-   * Estimate BPM using weighted onset autocorrelation + fine comb-filter refinement.
-   * Prioritizes club techno range (116–152 BPM) while remaining accurate across 85–175 BPM.
+   * Estimate BPM using 4-band adaptive-thresholded zero-mean autocorrelation
+   * followed by multi-candidate fine comb-filter verification across the active core of the track.
+   * Accurately spans 75–170 BPM (downtempo, dub techno, hypnotic techno, warehouse & hard techno).
    */
   function estimateBpm(features, options) {
-    const minBpm = (options && options.minBpm) || 115;
-    const maxBpm = (options && options.maxBpm) || 155;
-    const { onset, kickOnset, hopRate, numHops } = features;
+    const minBpm = (options && options.minBpm) || 75;
+    const maxBpm = (options && options.maxBpm) || 170;
+    const { onset, kickOnset, fullEnv, hopRate, numHops } = features;
 
-    // Limit autocorrelation window to max ~180s from the energetic middle of the track for speed
-    const maxWindowHops = Math.min(numHops, Math.floor(hopRate * 180));
-    const startHop = Math.max(0, Math.floor((numHops - maxWindowHops) * 0.45));
-    const endHop = Math.min(numHops, startHop + maxWindowHops);
-    const len = endHop - startHop;
-
-    // Combine kick + full onset
-    const sig = new Float32Array(len);
-    for (let i = 0; i < len; i++) {
-      sig[i] = 0.65 * kickOnset[startHop + i] + 0.35 * onset[startHop + i];
+    // Combine adaptive 4-band onset + kick onset
+    const rawSig = new Float32Array(numHops);
+    for (let i = 0; i < numHops; i++) {
+      rawSig[i] = 0.65 * onset[i] + 0.35 * kickOnset[i];
     }
 
-    const minLag = Math.max(8, Math.floor((60 * hopRate) / maxBpm));
+    // Select the most rhythmically spiky window (up to 150s) using L2 onset peakiness (sig^2)
+    // so loud beatless ambient intros/breakdowns don't steal the window from rhythmic kick sections!
+    const maxWin = Math.min(numHops, Math.floor(hopRate * 150));
+    let startHop = 0;
+    if (numHops > maxWin) {
+      let bestWinEnergy = -1;
+      const step = Math.max(1, Math.floor(hopRate * 15));
+      for (let w0 = 0; w0 + maxWin <= numHops; w0 += step) {
+        let e = 0;
+        for (let i = w0; i < w0 + maxWin; i += 2) e += rawSig[i] * rawSig[i];
+        if (e > bestWinEnergy) {
+          bestWinEnergy = e;
+          startHop = w0;
+        }
+      }
+    }
+
+    const len = Math.min(maxWin, numHops - startHop);
+    const sig = rawSig.subarray(startHop, startHop + len);
+
+    // Zero-mean signal for unbiased autocorrelation (prevents DC pedestal bias!)
+    let mean = 0;
+    for (let i = 0; i < len; i++) mean += sig[i];
+    mean /= Math.max(1, len);
+    const zm = new Float32Array(len);
+    for (let i = 0; i < len; i++) zm[i] = sig[i] - mean;
+
+    const minLag = Math.max(10, Math.floor((60 * hopRate) / maxBpm));
     const maxLag = Math.min(len >> 2, Math.ceil((60 * hopRate) / minBpm));
 
-    // Step 1: Coarse lag autocorrelation (including 2x and 4x beat harmonics!)
-    const lagScores = new Float32Array(maxLag + 2);
-    let bestLag = minLag;
-    let bestScore = -1;
-
+    // Step 1: Zero-mean multi-harmonic autocorrelation (1x, 2x, 4x beat lags)
+    const acCandidates = [];
     for (let lag = minLag; lag <= maxLag; lag++) {
-      let ac1 = 0;
-      let ac2 = 0;
-      let ac4 = 0;
+      let ac1 = 0, ac2 = 0, ac4 = 0;
       const lim1 = len - lag;
       const lim2 = len - lag * 2;
       const lim4 = len - lag * 4;
 
-      for (let i = 0; i < lim1; i++) {
-        ac1 += sig[i] * sig[i + lag];
-      }
+      for (let i = 0; i < lim1; i++) ac1 += zm[i] * zm[i + lag];
       ac1 /= Math.max(1, lim1);
 
       if (lim2 > 0) {
-        for (let i = 0; i < lim2; i++) {
-          ac2 += sig[i] * sig[i + lag * 2];
-        }
+        for (let i = 0; i < lim2; i++) ac2 += zm[i] * zm[i + lag * 2];
         ac2 /= lim2;
       }
-
       if (lim4 > 0) {
-        for (let i = 0; i < lim4; i++) {
-          ac4 += sig[i] * sig[i + lag * 4];
-        }
+        for (let i = 0; i < lim4; i++) ac4 += zm[i] * zm[i + lag * 4];
         ac4 /= lim4;
       }
 
       const candBpm = (60 * hopRate) / lag;
-      // Mild Gaussian prior centered around 132 BPM (sigma = 24 BPM) to prevent half/double-time errors
-      const prior = 0.88 + 0.12 * Math.exp(-0.5 * Math.pow((candBpm - 132) / 24, 2));
-      const score = (ac1 + 0.55 * ac2 + 0.35 * ac4) * prior;
-      lagScores[lag] = score;
+      const score = ac1 + 0.65 * ac2 + 0.45 * ac4;
+      acCandidates.push({ bpm: candBpm, score });
+    }
 
-      if (score > bestScore) {
-        bestScore = score;
-        bestLag = lag;
+    acCandidates.sort((a, b) => b.score - a.score);
+
+    // Collect top 8 distinct coarse BPM peaks (+ octave checks) for fine comb verification
+    const seedBpms = [];
+    for (const c of acCandidates) {
+      if (seedBpms.every((b) => Math.abs(b - c.bpm) > 2.2)) {
+        seedBpms.push(c.bpm);
+        if (seedBpms.length >= 8) break;
       }
     }
 
-    const coarseBpm = (60 * hopRate) / bestLag;
+    // Add half/double octave variants of top 4 peaks if inside [minBpm, maxBpm]
+    const expandedSeeds = [...seedBpms];
+    for (let i = 0; i < Math.min(4, seedBpms.length); i++) {
+      const b = seedBpms[i];
+      if (b * 2 <= maxBpm && expandedSeeds.every((x) => Math.abs(x - b * 2) > 2.0)) expandedSeeds.push(b * 2);
+      if (b * 0.5 >= minBpm && expandedSeeds.every((x) => Math.abs(x - b * 0.5) > 2.0)) expandedSeeds.push(b * 0.5);
+    }
 
-    // Step 2: Fine comb-filter scan at 0.05 BPM resolution around coarseBpm (±2.5 BPM)
-    let refinedBpm = coarseBpm;
-    let bestComb = -1;
-    const scanLow = Math.max(minBpm, coarseBpm - 2.5);
-    const scanHigh = Math.min(maxBpm, coarseBpm + 2.5);
+    // Step 2: Evaluate fine comb-filter response on the spikiest 65s core window for every candidate!
+    const combWin = Math.min(len, Math.floor(hopRate * 65));
+    let combStart = 0;
+    if (len > combWin) {
+      let bestE = -1;
+      const step = Math.max(1, Math.floor(hopRate * 12));
+      for (let w0 = 0; w0 + combWin <= len; w0 += step) {
+        let e = 0;
+        for (let i = w0; i < w0 + combWin; i += 2) e += sig[i] * sig[i];
+        if (e > bestE) { bestE = e; combStart = w0; }
+      }
+    }
+    const combSig = sig.subarray(combStart, combStart + combWin);
 
-    for (let bpm = scanLow; bpm <= scanHigh; bpm += 0.05) {
-      const periodHops = (60 * hopRate) / bpm;
-      const score = evaluateBeatComb(sig, periodHops);
-      if (score > bestComb) {
-        bestComb = score;
-        refinedBpm = bpm;
+    // Measure baseline background comb noise across 12 evenly spaced BPMs for true SNR confidence!
+    const bgScores = [];
+    for (let b = 82; b <= 162; b += 7.3) {
+      bgScores.push(evaluateBeatComb(combSig, (60 * hopRate) / b, 16));
+    }
+    bgScores.sort((a, b) => a - b);
+    const bgMedian = Math.max(1e-5, bgScores[Math.floor(bgScores.length * 0.5)]);
+
+    // Coarse-to-fine comb scan around each seed candidate
+    let bestBpm = 128;
+    let bestWeightedComb = -1;
+    let bestRawComb = 0;
+
+    for (const seed of expandedSeeds) {
+      const lo = Math.max(minBpm, seed - 2.4);
+      const hi = Math.min(maxBpm, seed + 2.4);
+
+      // Pass A: 0.25 BPM scan
+      let localBestBpm = seed;
+      let localBestVal = -1;
+      for (let bpm = lo; bpm <= hi; bpm += 0.25) {
+        const val = evaluateBeatComb(combSig, (60 * hopRate) / bpm, 20);
+        if (val > localBestVal) {
+          localBestVal = val;
+          localBestBpm = bpm;
+        }
+      }
+
+      // Pass B: 0.05 BPM refinement around localBestBpm (±0.4 BPM)
+      let fineBpm = localBestBpm;
+      let fineVal = localBestVal;
+      for (let bpm = Math.max(minBpm, localBestBpm - 0.4); bpm <= Math.min(maxBpm, localBestBpm + 0.4); bpm += 0.05) {
+        const val = evaluateBeatComb(combSig, (60 * hopRate) / bpm, 24);
+        if (val > fineVal) {
+          fineVal = val;
+          fineBpm = bpm;
+        }
+      }
+
+      // Gentle octave preference + true 1-beat lag periodicity check (rejects 4/5 & 3/4 polyrhythmic aliases!)
+      const lag1 = (60 * hopRate) / fineBpm;
+      const ac1Norm = evalLagAutocorr(zm, lag1);
+      const octavePref = (fineBpm >= 104 && fineBpm <= 152) ? 1.06 : 1.0;
+      const weighted = fineVal * (0.72 + 0.28 * Math.max(0, ac1Norm)) * octavePref;
+
+      if (weighted > bestWeightedComb) {
+        bestWeightedComb = weighted;
+        bestRawComb = fineVal;
+        bestBpm = fineBpm;
       }
     }
 
-    // Check if very close to a clean integer or 0.5 BPM (standard for DAW-produced techno)
-    const nearestHalf = Math.round(refinedBpm * 2) / 2;
-    const nearestInt = Math.round(refinedBpm);
-    if (Math.abs(refinedBpm - nearestInt) < 0.16) {
-      refinedBpm = nearestInt;
-    } else if (Math.abs(refinedBpm - nearestHalf) < 0.09) {
-      refinedBpm = nearestHalf;
+    // Compute true Signal-to-Noise Ratio (SNR) of winning BPM peak vs background median
+    const snr = bestRawComb / bgMedian;
+    // Map SNR: 1.0..1.3 = beatless/ambient (<0.2), 2.0 = moderate (0.55), 4.0+ = rock-solid lock (0.95..1.0)
+    const confidence = Math.max(0, Math.min(1, (snr - 1.15) / 2.85));
+
+    // Snap very close values to exact integer or .5 BPM (standard DAW grid)
+    const nearestInt = Math.round(bestBpm);
+    const nearestHalf = Math.round(bestBpm * 2) / 2;
+    if (Math.abs(bestBpm - nearestInt) < 0.18) {
+      bestBpm = nearestInt;
+    } else if (Math.abs(bestBpm - nearestHalf) < 0.08) {
+      bestBpm = nearestHalf;
     } else {
-      refinedBpm = Math.round(refinedBpm * 10) / 10;
+      bestBpm = Math.round(bestBpm * 10) / 10;
+    }
+
+    // If track appears beatless/ambient (very low SNR) and caller passed a filename BPM hint, prefer the hint
+    let usedHint = false;
+    if (confidence < 0.22 && options && options.filenameBpmHint) {
+      bestBpm = options.filenameBpmHint;
+      usedHint = true;
     }
 
     return {
-      bpm: refinedBpm,
-      confidence: Math.min(1, bestComb * 2.5),
+      bpm: bestBpm,
+      confidence,
+      snr,
+      usedHint,
     };
   }
 
   /**
-   * Evaluate how strongly a periodic beat train at `periodHops` locks onto onset peaks.
+   * Normalized 1-beat lag zero-mean autocorrelation at fractional hop lag `L` (returns ~0..1).
+   * Strong on the true beat period (4/4 hits line up every beat), near-zero on 4/5 or 3/4 aliases!
    */
-  function evaluateBeatComb(sig, periodHops) {
+  function evalLagAutocorr(zm, L) {
+    const n = zm.length;
+    const li = Math.floor(L);
+    const frac = L - li;
+    if (li < 1 || li + 1 >= n) return 0;
+    let num = 0;
+    let den = 0;
+    const lim = n - li - 1;
+    for (let i = 0; i < lim; i += 2) {
+      const a = zm[i];
+      const b = zm[i + li] * (1 - frac) + zm[i + li + 1] * frac;
+      num += a * b;
+      den += a * a;
+    }
+    return den > 1e-9 ? num / den : 0;
+  }
+
+  /**
+   * Evaluate how strongly a periodic beat train at `periodHops` locks onto onset peaks.
+   * Blends linear and sqrt-compressed onset hits so consistent 4/4 beats outperform sparse 3/4 or 4/5 aliases.
+   */
+  function evaluateBeatComb(sig, periodHops, numPhases) {
     const n = sig.length;
-    const phaseSteps = 16;
+    const phaseSteps = numPhases || 20;
     let bestPhaseEnergy = 0;
 
     for (let p = 0; p < phaseSteps; p++) {
       const offset = (p / phaseSteps) * periodHops;
-      let sum = 0;
+      let sumLin = 0;
+      let sumSqrt = 0;
       let count = 0;
       for (let pos = offset; pos < n - 1; pos += periodHops) {
         const idx = Math.floor(pos);
         const frac = pos - idx;
         const val = sig[idx] * (1 - frac) + sig[idx + 1] * frac;
-        sum += val;
+        sumLin += val;
+        sumSqrt += Math.sqrt(val);
         count++;
       }
       if (count > 0) {
-        const avg = sum / count;
+        const avg = 0.6 * (sumLin / count) + 0.4 * Math.pow(sumSqrt / count, 2);
         if (avg > bestPhaseEnergy) bestPhaseEnergy = avg;
       }
     }

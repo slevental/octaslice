@@ -186,8 +186,16 @@
     }
   }
 
+  function parseBpmFromFilename(filename) {
+    const m = String(filename || '').match(/(?:^|[\s_\-\[(])(\d{2,3}(?:\.\d)?)\s*bpm\b/i);
+    if (!m) return null;
+    const v = parseFloat(m[1]);
+    return (v >= 60 && v <= 220) ? v : null;
+  }
+
   function buildAnalyzedTrack(rawFilename, audio) {
     const mono = OctaSlice.wav.mixToMono(audio.channelData);
+    const filenameBpmHint = parseBpmFromFilename(rawFilename);
     const analysisOptions = {
       strategy: 'progression',
       minLoopBars: 4,
@@ -196,6 +204,7 @@
       distinctMode: 'adjacent',
       targetSlices: 0,
       zeroCross: true,
+      filenameBpmHint,
     };
     const analysis = OctaSlice.dsp.analyzeTrack(mono, audio.sampleRate, analysisOptions);
 
