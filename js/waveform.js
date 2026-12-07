@@ -48,7 +48,8 @@
       this.hoverFrame = -1;
       this.lastClientX = 0;
       this.lastClientY = 0;
-      this.mods = { shift: false, cmd: false, alt: false };
+      this._zHeld = false;
+      this.mods = { shift: false, fine: false, loupe: false };
 
       this.loupeEl = typeof document !== 'undefined' ? document.getElementById('waveLoupe') : null;
       this.loupeCanvas = typeof document !== 'undefined' ? document.getElementById('waveLoupeCanvas') : null;
@@ -236,8 +237,7 @@
         const hit = this._hitTestHandle(x, y, w, rect.height);
         if (hit) {
           this.mods.shift = e.shiftKey;
-          this.mods.cmd = e.metaKey || e.ctrlKey;
-          this.mods.alt = e.altKey;
+          this.mods.loupe = this._zHeld || e.altKey;
           this.lastClientX = e.clientX;
           this.lastClientY = e.clientY;
           const s = this.track.slices[this.selectedSliceIndex];
@@ -303,8 +303,7 @@
       window.addEventListener('mousemove', (e) => {
         if (!this.track) return;
         this.mods.shift = e.shiftKey;
-        this.mods.cmd = e.metaKey || e.ctrlKey;
-        this.mods.alt = e.altKey;
+        this.mods.loupe = this._zHeld || e.altKey;
         this.lastClientX = e.clientX;
         this.lastClientY = e.clientY;
 
@@ -353,9 +352,9 @@
           return;
         }
 
-        // Cmd/Ctrl -> fine free zero-crossing snap; Shift -> crisp dashed bars with grid snap; Option/Alt -> wave loupe!
+        // F -> fine free zero-crossing snap; Shift -> crisp dashed bars; Z or Option/Alt -> wave loupe!
         const rawFrame = this.xToFrame(x, rect.width);
-        const freeOverride = this.mods.cmd;
+        const freeOverride = this.mods.fine;
         const snapped = this.snapFrame(rawFrame, freeOverride);
         const s = this.track.slices[this.drag.sliceIndex];
         if (!s) return;
@@ -394,17 +393,30 @@
         }
       });
 
-      // Instant modifier key feedback while dragging or hovering S/L/E (no need to move mouse!)
+      // Zero-browser-collision modifier keys while dragging or hovering S/L/E:
+      //   Shift -> Dashed bar grid | Z or Option/Alt -> Wave loupe | F -> Fine free zero-cross snap
       const syncModsFromKey = (e) => {
+        const tag = e.target && e.target.tagName;
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+
+        const isDown = e.type === 'keydown';
+        const key = (e.key || '').toLowerCase();
+        if (key === 'z') this._zHeld = isDown;
+        if (key === 'f') this.mods.fine = isDown;
+
         const nextShift = e.shiftKey;
-        const nextCmd = e.metaKey || e.ctrlKey;
-        const nextAlt = e.altKey;
-        const changed = nextShift !== this.mods.shift || nextCmd !== this.mods.cmd || nextAlt !== this.mods.alt;
-        this.mods.shift = nextShift;
-        this.mods.cmd = nextCmd;
-        this.mods.alt = nextAlt;
-        if (!changed || !this.track) return;
+        const nextLoupe = this._zHeld || e.altKey;
         const isSliceDrag = this.drag && ['start', 'loop', 'end'].includes(this.drag.type);
+
+        // Prevent Alt menu focus or accidental shortcuts while dragging
+        if (isSliceDrag && (key === 'z' || key === 'f' || e.key === 'Alt')) {
+          e.preventDefault();
+        }
+
+        const changed = nextShift !== this.mods.shift || nextLoupe !== this.mods.loupe || key === 'f';
+        this.mods.shift = nextShift;
+        this.mods.loupe = nextLoupe;
+        if (!changed || !this.track) return;
         if (isSliceDrag || this.hoverHandle) {
           this.render();
           this._updateLoupe();
@@ -413,9 +425,10 @@
       window.addEventListener('keydown', syncModsFromKey);
       window.addEventListener('keyup', syncModsFromKey);
       window.addEventListener('blur', () => {
+        this._zHeld = false;
         this.mods.shift = false;
-        this.mods.cmd = false;
-        this.mods.alt = false;
+        this.mods.fine = false;
+        this.mods.loupe = false;
         this._hideLoupe();
       });
 
@@ -913,9 +926,9 @@
         this._drawSliceOverlay(ctx, pat, sel, this.selectedSliceIndex, w, h, waveTop, true);
       }
 
-      // 4b. High-Contrast Dashed Bar Grid Overlay when holding Shift or Cmd/Ctrl while dragging S / L / E!
+      // 4b. High-Contrast Dashed Bar Grid Overlay when holding Shift or F while dragging S / L / E!
       const isSliceDragging = this.drag && ['start', 'loop', 'end'].includes(this.drag.type);
-      if (isSliceDragging && (this.mods.shift || this.mods.cmd) && this.track.grid && sel) {
+      if (isSliceDragging && (this.mods.shift || this.mods.fine) && this.track.grid && sel) {
         this._drawDragDashedBars(ctx, sel, w, h, waveTop, startFrame, endFrame, visibleFrames);
       }
 
@@ -1122,7 +1135,7 @@
       const barDisp = Math.max(1, Math.floor(activeBarFloat) + 1);
       const beatDisp = Math.max(1, Math.min(4, Math.floor(((activeBarFloat % 1) + 1) % 1 * 4) + 1));
       const loopBars = ((slice.end - (slice.loopEnabled ? slice.loop : slice.start)) / barFrames).toFixed(1).replace(/\.0$/, '');
-      const modeLabel = this.mods.cmd ? 'FINE' : 'BAR GRID';
+      const modeLabel = this.mods.fine ? 'FINE' : 'BAR GRID';
       const hudTxt = `${this.drag.type.toUpperCase()} B${barDisp}.${beatDisp} · ${loopBars}B · ${modeLabel}`;
 
       ctx.font = '700 9px "Silkscreen", ui-monospace, monospace';
@@ -1166,7 +1179,7 @@
         ? this.drag.type
         : this.hoverHandle;
 
-      if (!this.mods.alt || !activeHandle) {
+      if (!this.mods.loupe || !activeHandle) {
         this._hideLoupe();
         return;
       }
@@ -1185,7 +1198,7 @@
       // Default Option/Alt zoom = ±1 BAR (2 full bars: 1 bar ending on left | CUT | 1 bar starting on right!)
       // so volume/energy separation between one track section ending and the next starting is crystal clear!
       // Option + Cmd/Ctrl = ±35 ms ultra-micro raw PCM transient / zero-crossing microscope!
-      const isMicro = this.mods.cmd;
+      const isMicro = this.mods.fine;
       const beatFrames = this.track.grid ? this.track.grid.beatFrames : Math.round(sr * 0.4615);
       const barFrames = this.track.grid ? this.track.grid.barFrames : beatFrames * 4;
       const halfSamples = isMicro
