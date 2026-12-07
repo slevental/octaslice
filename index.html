@@ -278,7 +278,7 @@
                 <button id="btnAddSlice" class="btn-sm">+ SLICE</button>
               </div>
               <div class="wave-hint">
-                Drag <strong>S / L / E</strong> · <strong>Space</strong> play · <strong>[ ]</strong> prev/next · <strong>Enter</strong> exit loop · <strong>1–0</strong> pads
+                Drag <strong>S/L/E</strong> · <strong>Shift</strong> dashed bars · <strong>⌥Opt</strong> wave loupe · <strong>⌘Cmd</strong> fine · <strong>Space</strong> play
               </div>
             </div>
           </section>
@@ -426,6 +426,19 @@
     <div class="global-drop-box">
       <div class="drop-overlay-title">DROP WAV TRACKS TO ADD TO CRATE</div>
       <div class="drop-overlay-sub">Auto-detects tempo, 4/4 grid &amp; seamless Start → Loop → End Octatrack slices</div>
+    </div>
+  </div>
+
+  <!-- PRECISION WAVEFORM LOUPE POPUP (Hold Option / Alt while dragging S / L / E) -->
+  <div id="waveLoupe" class="wave-loupe hidden" aria-hidden="true">
+    <div class="wave-loupe-head">
+      <span id="waveLoupeTitle">LOUPE // S</span>
+      <span id="waveLoupeMeta">00:00.000 · 0 FRM</span>
+    </div>
+    <canvas id="waveLoupeCanvas" class="wave-loupe-canvas" width="280" height="96"></canvas>
+    <div class="wave-loupe-foot">
+      <span id="waveLoupeScale">±40 MS RAW PCM</span>
+      <span id="waveLoupeSnap">0-CROSS ✓</span>
     </div>
   </div>
 

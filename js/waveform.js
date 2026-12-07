@@ -46,6 +46,16 @@
       this.drag = null;
       this.hoverHandle = null;
       this.hoverFrame = -1;
+      this.lastClientX = 0;
+      this.lastClientY = 0;
+      this.mods = { shift: false, cmd: false, alt: false };
+
+      this.loupeEl = typeof document !== 'undefined' ? document.getElementById('waveLoupe') : null;
+      this.loupeCanvas = typeof document !== 'undefined' ? document.getElementById('waveLoupeCanvas') : null;
+      this.loupeTitle = typeof document !== 'undefined' ? document.getElementById('waveLoupeTitle') : null;
+      this.loupeMeta = typeof document !== 'undefined' ? document.getElementById('waveLoupeMeta') : null;
+      this.loupeScale = typeof document !== 'undefined' ? document.getElementById('waveLoupeScale') : null;
+      this.loupeSnap = typeof document !== 'undefined' ? document.getElementById('waveLoupeSnap') : null;
 
       this._patterns = null;
 
@@ -225,6 +235,11 @@
 
         const hit = this._hitTestHandle(x, y, w, rect.height);
         if (hit) {
+          this.mods.shift = e.shiftKey;
+          this.mods.cmd = e.metaKey || e.ctrlKey;
+          this.mods.alt = e.altKey;
+          this.lastClientX = e.clientX;
+          this.lastClientY = e.clientY;
           const s = this.track.slices[this.selectedSliceIndex];
           this.drag = {
             type: hit,
@@ -235,6 +250,8 @@
             startX: x,
             width: w,
           };
+          this.render();
+          this._updateLoupe();
           return;
         }
 
@@ -285,6 +302,12 @@
 
       window.addEventListener('mousemove', (e) => {
         if (!this.track) return;
+        this.mods.shift = e.shiftKey;
+        this.mods.cmd = e.metaKey || e.ctrlKey;
+        this.mods.alt = e.altKey;
+        this.lastClientX = e.clientX;
+        this.lastClientY = e.clientY;
+
         const rect = mc.getBoundingClientRect();
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
@@ -295,6 +318,10 @@
             this.hoverHandle = hit;
             this.hoverFrame = this.xToFrame(x, rect.width);
             mc.style.cursor = hit ? 'ew-resize' : y <= RULER_H ? 'pointer' : 'crosshair';
+            this._updateLoupe();
+          } else if (this.hoverHandle) {
+            this.hoverHandle = null;
+            this._hideLoupe();
           }
           return;
         }
@@ -326,8 +353,10 @@
           return;
         }
 
+        // Cmd/Ctrl -> fine free zero-crossing snap; Shift -> crisp dashed bars with grid snap; Option/Alt -> wave loupe!
         const rawFrame = this.xToFrame(x, rect.width);
-        const snapped = this.snapFrame(rawFrame, e.shiftKey);
+        const freeOverride = this.mods.cmd;
+        const snapped = this.snapFrame(rawFrame, freeOverride);
         const s = this.track.slices[this.drag.sliceIndex];
         if (!s) return;
 
@@ -349,6 +378,7 @@
           this.cb.onSliceMutated(this.drag.sliceIndex, false);
         }
         this.render();
+        this._updateLoupe();
       });
 
       window.addEventListener('mouseup', () => {
@@ -356,10 +386,37 @@
           const wasSlice = ['start', 'loop', 'end'].includes(this.drag.type);
           const idx = this.drag.sliceIndex;
           this.drag = null;
+          this._hideLoupe();
           if (wasSlice && this.cb.onSliceMutated) {
             this.cb.onSliceMutated(idx, true);
           }
+          this.render();
         }
+      });
+
+      // Instant modifier key feedback while dragging or hovering S/L/E (no need to move mouse!)
+      const syncModsFromKey = (e) => {
+        const nextShift = e.shiftKey;
+        const nextCmd = e.metaKey || e.ctrlKey;
+        const nextAlt = e.altKey;
+        const changed = nextShift !== this.mods.shift || nextCmd !== this.mods.cmd || nextAlt !== this.mods.alt;
+        this.mods.shift = nextShift;
+        this.mods.cmd = nextCmd;
+        this.mods.alt = nextAlt;
+        if (!changed || !this.track) return;
+        const isSliceDrag = this.drag && ['start', 'loop', 'end'].includes(this.drag.type);
+        if (isSliceDrag || this.hoverHandle) {
+          this.render();
+          this._updateLoupe();
+        }
+      };
+      window.addEventListener('keydown', syncModsFromKey);
+      window.addEventListener('keyup', syncModsFromKey);
+      window.addEventListener('blur', () => {
+        this.mods.shift = false;
+        this.mods.cmd = false;
+        this.mods.alt = false;
+        this._hideLoupe();
       });
 
       oc.addEventListener('mousedown', (e) => {
@@ -839,6 +896,12 @@
         this._drawSliceOverlay(ctx, pat, sel, this.selectedSliceIndex, w, h, waveTop, true);
       }
 
+      // 4b. High-Contrast Dashed Bar Grid Overlay when holding Shift or Cmd/Ctrl while dragging S / L / E!
+      const isSliceDragging = this.drag && ['start', 'loop', 'end'].includes(this.drag.type);
+      if (isSliceDragging && (this.mods.shift || this.mods.cmd) && this.track.grid && sel) {
+        this._drawDragDashedBars(ctx, sel, w, h, waveTop, startFrame, endFrame, visibleFrames);
+      }
+
       // 5. Crisp Pixelated Live Playhead
       if (this.playhead.playing) {
         const px = Math.floor(this.frameToX(this.playhead.frame, w));
@@ -973,6 +1036,284 @@
       ctx.font = '700 9.5px "Silkscreen", ui-monospace, monospace';
       ctx.textAlign = 'center';
       ctx.fillText(letter, flagX + HANDLE_W * 0.5, flagY + 11.5);
+    }
+
+    /**
+     * High-contrast dashed Bar & Beat guide overlay shown when holding Shift (or Cmd/Ctrl)
+     * while dragging S / L / E handles, plus live bar position HUD pill next to the handle!
+     */
+    _drawDragDashedBars(ctx, slice, w, h, waveTop, startFrame, endFrame, visibleFrames) {
+      const { gridOffsetFrames, barFrames, beatFrames } = this.track.grid;
+      const pxPerBar = (barFrames / visibleFrames) * w;
+      const firstBar = Math.max(0, Math.floor((startFrame - gridOffsetFrames) / barFrames));
+      const lastBar = Math.ceil((endFrame - gridOffsetFrames) / barFrames);
+      const barStep = pxPerBar >= 16 ? 1 : pxPerBar >= 8 ? 2 : 4;
+      const labelStep = pxPerBar >= 36 ? 1 : pxPerBar >= 18 ? 2 : pxPerBar >= 9 ? 4 : 8;
+
+      const activeFrame = this.drag.type === 'start' ? slice.start : this.drag.type === 'loop' ? slice.loop : slice.end;
+      const activeBarFloat = (activeFrame - gridOffsetFrames) / barFrames;
+      const nearestBar = Math.round(activeBarFloat);
+
+      ctx.font = '700 9px "Silkscreen", ui-monospace, monospace';
+      ctx.textAlign = 'left';
+
+      for (let b = firstBar; b <= lastBar; b += barStep) {
+        const bf = gridOffsetFrames + b * barFrames;
+        const x = Math.floor(this.frameToX(bf, w));
+        if (x < -8 || x > w + 8) continue;
+
+        const isNearest = b === nearestBar;
+        const is4Bar = b % 4 === 0;
+
+        // Crisp high-contrast dashed vertical bar lines (4px on, 3px off)
+        ctx.fillStyle = isNearest ? COL_PURE : is4Bar ? 'rgba(238, 238, 242, 0.72)' : 'rgba(238, 238, 242, 0.36)';
+        const dashOn = isNearest ? 5 : 4;
+        const dashPeriod = isNearest ? 8 : 7;
+        for (let py = waveTop; py < h; py += dashPeriod) {
+          ctx.fillRect(x, py, isNearest ? 2 : 1, Math.min(dashOn, h - py));
+        }
+
+        // Ruler bar ticks & inverted badge on the snapped bar
+        if (isNearest) {
+          const tag = `B${b + 1}`;
+          const tw = Math.max(26, tag.length * 7 + 8);
+          ctx.fillStyle = COL_PURE;
+          ctx.fillRect(Math.max(2, Math.min(w - tw - 2, x - Math.floor(tw * 0.5))), 2, tw, RULER_H - 4);
+          ctx.fillStyle = COL_BG;
+          ctx.textAlign = 'center';
+          ctx.fillText(tag, Math.max(2 + tw * 0.5, Math.min(w - tw * 0.5 - 2, x)), 14);
+          ctx.textAlign = 'left';
+        } else if (b % labelStep === 0) {
+          ctx.fillStyle = is4Bar ? COL_WHITE : COL_GRAY_HI;
+          ctx.fillText(`B${b + 1}`, x + 3, 14);
+        }
+
+        // Sub-beat dashes when zoomed in enough
+        if (pxPerBar >= 44) {
+          ctx.fillStyle = 'rgba(238, 238, 242, 0.22)';
+          for (let beat = 1; beat < 4; beat++) {
+            const bx = Math.floor(this.frameToX(bf + beat * beatFrames, w));
+            for (let py = waveTop; py < h; py += 6) {
+              ctx.fillRect(bx, py, 1, 2);
+            }
+          }
+        }
+      }
+
+      // Floating handle HUD pill inside canvas showing exact Bar.Beat + Loop Length
+      const hx = Math.floor(this.frameToX(activeFrame, w));
+      const barDisp = Math.max(1, Math.floor(activeBarFloat) + 1);
+      const beatDisp = Math.max(1, Math.min(4, Math.floor(((activeBarFloat % 1) + 1) % 1 * 4) + 1));
+      const loopBars = ((slice.end - (slice.loopEnabled ? slice.loop : slice.start)) / barFrames).toFixed(1).replace(/\.0$/, '');
+      const modeLabel = this.mods.cmd ? 'FINE' : 'BAR GRID';
+      const hudTxt = `${this.drag.type.toUpperCase()} B${barDisp}.${beatDisp} · ${loopBars}B · ${modeLabel}`;
+
+      ctx.font = '700 9px "Silkscreen", ui-monospace, monospace';
+      const hudW = Math.max(132, hudTxt.length * 6.8 + 14);
+      const hudH = 18;
+      let hudX = hx + 10;
+      if (hudX + hudW > w - 6) hudX = hx - hudW - 10;
+      hudX = Math.max(6, Math.min(w - hudW - 6, hudX));
+      const hudY = h - hudH - 8;
+
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(hudX, hudY, hudW, hudH);
+      ctx.strokeStyle = COL_PURE;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(hudX + 0.5, hudY + 0.5, hudW - 1, hudH - 1);
+      ctx.fillStyle = COL_PURE;
+      ctx.textAlign = 'center';
+      ctx.fillText(hudTxt, hudX + hudW * 0.5, hudY + 12);
+    }
+
+    /**
+     * Hide the floating Option/Alt waveform precision Loupe popup.
+     */
+    _hideLoupe() {
+      if (this.loupeEl) {
+        this.loupeEl.classList.add('hidden');
+      }
+    }
+
+    /**
+     * Render & position the zoomed-in Elektron OLED Precision Loupe popup (#waveLoupe)
+     * whenever Option/Alt is held while dragging (or hovering) S / L / E!
+     */
+    _updateLoupe() {
+      if (!this.loupeEl || !this.loupeCanvas || !this.track || !this.track.mono) {
+        this._hideLoupe();
+        return;
+      }
+
+      const activeHandle = (this.drag && ['start', 'loop', 'end'].includes(this.drag.type))
+        ? this.drag.type
+        : this.hoverHandle;
+
+      if (!this.mods.alt || !activeHandle) {
+        this._hideLoupe();
+        return;
+      }
+
+      const s = this.track.slices[this.selectedSliceIndex];
+      if (!s) {
+        this._hideLoupe();
+        return;
+      }
+
+      const targetFrame = activeHandle === 'start' ? s.start : activeHandle === 'loop' ? s.loop : s.end;
+      const sr = this.track.sampleRate;
+      const mono = this.track.mono;
+      const total = mono.length;
+
+      // Ultra-micro zoom (±15ms) if Option + Cmd held together, else ±40ms raw PCM!
+      const halfMs = this.mods.cmd ? 15 : 40;
+      const halfSamples = Math.max(128, Math.round((halfMs / 1000) * sr));
+
+      // Position popup cleanly above the handle (clamped inside viewport)
+      const rect = this.mainCanvas.getBoundingClientRect();
+      const hx = rect.left + this.frameToX(targetFrame, rect.width);
+      const popW = 288;
+      const popH = 142;
+      let left = Math.round(hx - popW * 0.5);
+      left = Math.max(10, Math.min(global.innerWidth - popW - 10, left));
+      let top = Math.round(rect.top - popH - 10);
+      if (top < 58) top = Math.round(rect.bottom + 10);
+      top = Math.max(58, Math.min(global.innerHeight - popH - 10, top));
+
+      this.loupeEl.style.left = `${left}px`;
+      this.loupeEl.style.top = `${top}px`;
+      this.loupeEl.classList.remove('hidden');
+
+      // Update header/footer text
+      const sec = targetFrame / sr;
+      const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+      const ss = (sec % 60).toFixed(3).padStart(6, '0');
+      const letter = activeHandle === 'start' ? 'S / START' : activeHandle === 'loop' ? 'L / LOOP' : 'E / END';
+      if (this.loupeTitle) this.loupeTitle.textContent = `LOUPE // ${letter}`;
+      if (this.loupeMeta) this.loupeMeta.textContent = `${mm}:${ss} · ${targetFrame.toLocaleString()}`;
+      if (this.loupeScale) this.loupeScale.textContent = `±${halfMs} MS RAW PCM${this.mods.cmd ? ' (ULTRA)' : ''}`;
+
+      const prevSample = targetFrame > 0 ? mono[targetFrame - 1] : 0;
+      const curSample = mono[Math.min(total - 1, targetFrame)] || 0;
+      const isZeroCross = (prevSample <= 0 && curSample >= 0) || Math.abs(curSample) < 0.015;
+      if (this.loupeSnap) {
+        this.loupeSnap.textContent = isZeroCross ? '0-CROSS ✓' : `AMP ${curSample.toFixed(2)}`;
+      }
+
+      // Draw crisp pixelated raw PCM microscope view!
+      const canvas = this.loupeCanvas;
+      const ctx = canvas.getContext('2d');
+      const W = canvas.width;
+      const H = canvas.height;
+      const midY = Math.floor(H * 0.5);
+      const cx = Math.floor(W * 0.5);
+
+      ctx.imageSmoothingEnabled = false;
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(0, 0, W, H);
+
+      // Millisecond vertical reference grid (-halfMs, -halfMs/2, 0, +halfMs/2, +halfMs)
+      ctx.fillStyle = '#1e1e21';
+      for (const frac of [0.25, 0.75]) {
+        const gx = Math.floor(W * frac);
+        for (let py = 0; py < H; py += 4) ctx.fillRect(gx, py, 1, 2);
+      }
+
+      // Draw nearest Bar/Beat line if it falls inside ±halfSamples!
+      if (this.track.grid) {
+        const { gridOffsetFrames, beatFrames } = this.track.grid;
+        const nearestBeat = Math.round((targetFrame - gridOffsetFrames) / beatFrames);
+        const beatFrame = Math.round(gridOffsetFrames + nearestBeat * beatFrames);
+        const delta = beatFrame - targetFrame;
+        if (Math.abs(delta) <= halfSamples) {
+          const bx = Math.round(cx + (delta / halfSamples) * (W * 0.5));
+          ctx.fillStyle = '#55555a';
+          for (let py = 0; py < H; py += 3) ctx.fillRect(bx, py, 1, 1);
+        }
+      }
+
+      // Dotted zero-crossing horizontal centerline
+      ctx.fillStyle = '#36363b';
+      for (let px = 0; px < W; px += 3) ctx.fillRect(px, midY, 1, 1);
+
+      // Ghost seam preview: when inspecting L or E, overlay the opposite loop edge on the opposite half
+      // so the user can literally see End flowing into Loop at x = cx!
+      if (s.loopEnabled && (activeHandle === 'loop' || activeHandle === 'end')) {
+        const peerFrame = activeHandle === 'loop' ? s.end : s.loop;
+        const samplesPerPx = (halfSamples * 2) / W;
+        ctx.fillStyle = 'rgba(136, 136, 142, 0.28)';
+        for (let px = 0; px < W; px++) {
+          // Only show incoming/outgoing ghost on the side that wraps around
+          const showGhost = activeHandle === 'loop' ? px < cx : px > cx;
+          if (!showGhost) continue;
+          const f0 = Math.floor(peerFrame + (px - cx) * samplesPerPx);
+          const f1 = Math.max(f0 + 1, Math.floor(peerFrame + (px + 1 - cx) * samplesPerPx));
+          let minV = 0, maxV = 0;
+          for (let f = Math.max(0, f0); f < Math.min(total, f1); f++) {
+            const v = mono[f];
+            if (v < minV) minV = v;
+            if (v > maxV) maxV = v;
+          }
+          const y0 = Math.floor(midY - maxV * (H * 0.42));
+          const y1 = Math.ceil(midY - minV * (H * 0.42));
+          if (px % 2 === 0) ctx.fillRect(px, y0, 1, Math.max(1, y1 - y0));
+        }
+      }
+
+      // Draw actual raw PCM sound wave centered at targetFrame!
+      const samplesPerPx = (halfSamples * 2) / W;
+      let prevCenterY = midY;
+
+      for (let px = 0; px < W; px++) {
+        const f0 = Math.floor(targetFrame + (px - cx) * samplesPerPx);
+        const f1 = Math.max(f0 + 1, Math.floor(targetFrame + (px + 1 - cx) * samplesPerPx));
+        let minV = 1, maxV = -1, any = false;
+        for (let f = Math.max(0, f0); f < Math.min(total, f1); f++) {
+          const v = mono[f];
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+          any = true;
+        }
+        if (!any) { minV = 0; maxV = 0; }
+
+        const yTop = Math.floor(midY - maxV * (H * 0.43));
+        const yBot = Math.ceil(midY - minV * (H * 0.43));
+        const isActiveSide = activeHandle === 'end' ? px <= cx : px >= cx;
+
+        // Filled wave envelope
+        ctx.fillStyle = isActiveSide ? 'rgba(238, 238, 242, 0.35)' : 'rgba(136, 136, 142, 0.22)';
+        ctx.fillRect(px, yTop, 1, Math.max(1, yBot - yTop));
+
+        // Crisp 1px top/bottom wave contour
+        const curY = Math.round((yTop + yBot) * 0.5);
+        ctx.fillStyle = isActiveSide ? COL_PURE : COL_GRAY_HI;
+        ctx.fillRect(px, yTop, 1, 1);
+        ctx.fillRect(px, yBot, 1, 1);
+        if (px > 0 && Math.abs(curY - prevCenterY) > 1) {
+          const yMin = Math.min(curY, prevCenterY);
+          const yMax = Math.max(curY, prevCenterY);
+          ctx.fillRect(px, yMin, 1, yMax - yMin);
+        }
+        prevCenterY = curY;
+      }
+
+      // Exact center cut beam (x = cx) + stepped pixel arrows top & bottom!
+      ctx.fillStyle = COL_PLAY_LEAD;
+      ctx.fillRect(cx, 0, 1, H);
+      ctx.fillStyle = COL_PURE;
+      ctx.fillRect(cx - 3, 0, 7, 2);
+      ctx.fillRect(cx - 2, 2, 5, 2);
+      ctx.fillRect(cx - 1, 4, 3, 2);
+      ctx.fillRect(cx - 3, H - 2, 7, 2);
+      ctx.fillRect(cx - 2, H - 4, 5, 2);
+      ctx.fillRect(cx - 1, H - 6, 3, 2);
+
+      // Center zero-crossing sample dot
+      const sampleDotY = Math.round(midY - curSample * (H * 0.43));
+      ctx.fillStyle = COL_PURE;
+      ctx.fillRect(cx - 2, sampleDotY - 2, 5, 5);
+      ctx.fillStyle = COL_BG;
+      ctx.fillRect(cx - 1, sampleDotY - 1, 3, 3);
     }
   }
 
