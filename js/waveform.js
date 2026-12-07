@@ -833,19 +833,36 @@
 
       if (useRawPcm) {
         const mono = this.track.mono;
+        // Scan local visible peak for clean dynamic scaling when deeply zoomed in
+        let localPeak = 0.05;
+        const scanStep = Math.max(1, Math.floor(visibleFrames / 4096));
+        for (let f = Math.max(0, startFrame); f < Math.min(total, endFrame); f += scanStep) {
+          const av = Math.abs(mono[f]);
+          if (av > localPeak) localPeak = av;
+        }
+        const invPeak = 1 / Math.max(0.05, localPeak);
+
         for (let px = 0; px < w; px += colStep) {
           const f0 = Math.max(0, Math.floor(startFrame + px * samplesPerPx));
           const f1 = Math.min(total, Math.max(f0 + 1, Math.floor(startFrame + (px + colStep) * samplesPerPx)));
-          let minV = 0, maxV = 0;
+          let minV = 0, maxV = 0, sumSq = 0;
+          const cnt = Math.max(1, f1 - f0);
           for (let f = f0; f < f1; f++) {
             const v = mono[f];
             if (v < minV) minV = v;
             if (v > maxV) maxV = v;
+            sumSq += v * v;
           }
-          const yTop = Math.floor((midY - maxV * (waveH * 0.44)) / 2) * 2;
-          const yBot = Math.ceil((midY - minV * (waveH * 0.44)) / 2) * 2;
-          ctx.fillStyle = COL_WHITE;
+          const rms = Math.sqrt(sumSq / cnt) * invPeak;
+          const yTop = Math.floor((midY - Math.min(1, maxV * invPeak) * (waveH * 0.44)) / 2) * 2;
+          const yBot = Math.ceil((midY - Math.max(-1, minV * invPeak) * (waveH * 0.44)) / 2) * 2;
+          const rmsH = Math.max(2, Math.round((Math.min(1, rms * 1.35) * (waveH * 0.82)) / 2) * 2);
+
+          // Dim peak halo + bright RMS loudness core so kicks & dynamics pop clearly!
+          ctx.fillStyle = COL_GRAY_LO;
           ctx.fillRect(px, yTop, colW, Math.max(2, yBot - yTop));
+          ctx.fillStyle = COL_WHITE;
+          ctx.fillRect(px, midY - Math.floor(rmsH * 0.5), colW, rmsH);
         }
       } else {
         const bins = wf.bins;
@@ -1165,11 +1182,18 @@
       const mono = this.track.mono;
       const total = mono.length;
 
-      // Ultra-micro zoom (±15ms) if Option + Cmd held together, else ±40ms raw PCM!
-      const halfMs = this.mods.cmd ? 15 : 40;
-      const halfSamples = Math.max(128, Math.round((halfMs / 1000) * sr));
+      // Default Option/Alt zoom = ±1 BAR (2 full bars: 1 bar ending on left | CUT | 1 bar starting on right!)
+      // so volume/energy separation between one track section ending and the next starting is crystal clear!
+      // Option + Cmd/Ctrl = ±35 ms ultra-micro raw PCM transient / zero-crossing microscope!
+      const isMicro = this.mods.cmd;
+      const beatFrames = this.track.grid ? this.track.grid.beatFrames : Math.round(sr * 0.4615);
+      const barFrames = this.track.grid ? this.track.grid.barFrames : beatFrames * 4;
+      const halfSamples = isMicro
+        ? Math.max(256, Math.round(0.035 * sr))
+        : Math.max(8192, Math.round(barFrames));
+      const halfMs = Math.round((halfSamples / sr) * 1000);
 
-      // Position popup cleanly above the handle (clamped inside viewport)
+      // Position popup cleanly above or below the handle (clamped inside viewport)
       const rect = this.mainCanvas.getBoundingClientRect();
       const hx = rect.left + this.frameToX(targetFrame, rect.width);
       const popW = 288;
@@ -1184,6 +1208,21 @@
       this.loupeEl.style.top = `${top}px`;
       this.loupeEl.classList.remove('hidden');
 
+      // Scan local surrounding window [targetFrame - halfSamples .. targetFrame + halfSamples]
+      // for true local auto-gain normalization (so quiet breakdowns scale cleanly & loud drops show dynamics!)
+      const winStart = Math.max(0, targetFrame - halfSamples);
+      const winEnd = Math.min(total, targetFrame + halfSamples);
+      let localPeak = 0;
+      const peakStep = Math.max(1, Math.floor((winEnd - winStart) / 3000));
+      for (let f = winStart; f < winEnd; f += peakStep) {
+        const av = Math.abs(mono[f]);
+        if (av > localPeak) localPeak = av;
+      }
+      // Also check right-hand side specifically when at start of track (where left side is before frame 0)
+      const effectivePeak = Math.max(0.025, localPeak);
+      const gainScale = 1 / effectivePeak;
+      const autoGainDb = Math.round(20 * Math.log10(gainScale));
+
       // Update header/footer text
       const sec = targetFrame / sr;
       const mm = String(Math.floor(sec / 60)).padStart(2, '0');
@@ -1191,7 +1230,12 @@
       const letter = activeHandle === 'start' ? 'S / START' : activeHandle === 'loop' ? 'L / LOOP' : 'E / END';
       if (this.loupeTitle) this.loupeTitle.textContent = `LOUPE // ${letter}`;
       if (this.loupeMeta) this.loupeMeta.textContent = `${mm}:${ss} · ${targetFrame.toLocaleString()}`;
-      if (this.loupeScale) this.loupeScale.textContent = `±${halfMs} MS RAW PCM${this.mods.cmd ? ' (ULTRA)' : ''}`;
+      if (this.loupeScale) {
+        const gainTag = autoGainDb > 1 ? ` · +${autoGainDb}DB` : '';
+        this.loupeScale.textContent = isMicro
+          ? `±${halfMs} MS MICRO${gainTag}`
+          : `±1 BAR (2B)${gainTag}`;
+      }
 
       const prevSample = targetFrame > 0 ? mono[targetFrame - 1] : 0;
       const curSample = mono[Math.min(total - 1, targetFrame)] || 0;
@@ -1200,35 +1244,66 @@
         this.loupeSnap.textContent = isZeroCross ? '0-CROSS ✓' : `AMP ${curSample.toFixed(2)}`;
       }
 
-      // Draw crisp pixelated raw PCM microscope view!
+      // Draw crisp pixelated Elektron OLED Loupe view!
       const canvas = this.loupeCanvas;
       const ctx = canvas.getContext('2d');
       const W = canvas.width;
       const H = canvas.height;
       const midY = Math.floor(H * 0.5);
       const cx = Math.floor(W * 0.5);
+      const samplesPerPx = (halfSamples * 2) / W;
 
       ctx.imageSmoothingEnabled = false;
       ctx.fillStyle = COL_BG;
       ctx.fillRect(0, 0, W, H);
 
-      // Millisecond vertical reference grid (-halfMs, -halfMs/2, 0, +halfMs/2, +halfMs)
-      ctx.fillStyle = '#1e1e21';
-      for (const frac of [0.25, 0.75]) {
-        const gx = Math.floor(W * frac);
-        for (let py = 0; py < H; py += 4) ctx.fillRect(gx, py, 1, 2);
+      // Mark out-of-bounds areas (before sample 0 or past track end) with subtle diagonal pixel hatch
+      const trackStartPx = Math.round(cx + (0 - targetFrame) / samplesPerPx);
+      const trackEndPx = Math.round(cx + (total - targetFrame) / samplesPerPx);
+      if (trackStartPx > 0) {
+        ctx.fillStyle = '#151517';
+        ctx.fillRect(0, 0, Math.min(W, trackStartPx), H);
+        ctx.fillStyle = '#2a2a2e';
+        for (let py = 0; py < H; py += 4) {
+          for (let px = 0; px < Math.min(W, trackStartPx); px += 4) {
+            ctx.fillRect(px + ((py >> 2) & 1) * 2, py, 1, 1);
+          }
+        }
+      }
+      if (trackEndPx < W) {
+        const x0 = Math.max(0, trackEndPx);
+        ctx.fillStyle = '#151517';
+        ctx.fillRect(x0, 0, W - x0, H);
+        ctx.fillStyle = '#2a2a2e';
+        for (let py = 0; py < H; py += 4) {
+          for (let px = x0; px < W; px += 4) {
+            ctx.fillRect(px + ((py >> 2) & 1) * 2, py, 1, 1);
+          }
+        }
       }
 
-      // Draw nearest Bar/Beat line if it falls inside ±halfSamples!
-      if (this.track.grid) {
-        const { gridOffsetFrames, beatFrames } = this.track.grid;
-        const nearestBeat = Math.round((targetFrame - gridOffsetFrames) / beatFrames);
-        const beatFrame = Math.round(gridOffsetFrames + nearestBeat * beatFrames);
-        const delta = beatFrame - targetFrame;
-        if (Math.abs(delta) <= halfSamples) {
-          const bx = Math.round(cx + (delta / halfSamples) * (W * 0.5));
-          ctx.fillStyle = '#55555a';
-          for (let py = 0; py < H; py += 3) ctx.fillRect(bx, py, 1, 1);
+      // Draw Beat grid lines inside the ±2 beat window (or quarter markers in micro mode)
+      if (!isMicro && this.track.grid) {
+        const { gridOffsetFrames, barFrames } = this.track.grid;
+        const firstBeat = Math.floor((targetFrame - halfSamples - gridOffsetFrames) / beatFrames);
+        const lastBeat = Math.ceil((targetFrame + halfSamples - gridOffsetFrames) / beatFrames);
+        ctx.font = '700 8px "Silkscreen", ui-monospace, monospace';
+        ctx.textAlign = 'center';
+        for (let bt = firstBeat; bt <= lastBeat; bt++) {
+          const bf = Math.round(gridOffsetFrames + bt * beatFrames);
+          const bx = Math.round(cx + (bf - targetFrame) / samplesPerPx);
+          if (bx < 2 || bx > W - 2) continue;
+          const isBarDownbeat = ((bt % 4) + 4) % 4 === 0;
+          ctx.fillStyle = isBarDownbeat ? '#505056' : '#26262a';
+          for (let py = 0; py < H; py += isBarDownbeat ? 3 : 5) {
+            ctx.fillRect(bx, py, 1, isBarDownbeat ? 2 : 1);
+          }
+        }
+      } else {
+        ctx.fillStyle = '#232327';
+        for (const frac of [0.25, 0.75]) {
+          const gx = Math.floor(W * frac);
+          for (let py = 0; py < H; py += 4) ctx.fillRect(gx, py, 1, 2);
         }
       }
 
@@ -1236,65 +1311,103 @@
       ctx.fillStyle = '#36363b';
       for (let px = 0; px < W; px += 3) ctx.fillRect(px, midY, 1, 1);
 
-      // Ghost seam preview: when inspecting L or E, overlay the opposite loop edge on the opposite half
-      // so the user can literally see End flowing into Loop at x = cx!
-      if (s.loopEnabled && (activeHandle === 'loop' || activeHandle === 'end')) {
-        const peerFrame = activeHandle === 'loop' ? s.end : s.loop;
-        const samplesPerPx = (halfSamples * 2) / W;
-        ctx.fillStyle = 'rgba(136, 136, 142, 0.28)';
+      if (isMicro) {
+        // ULTRA-MICRO MODE (±35 ms): crisp 1-bit oscillographic PCM trace scaled to local surrounding peak!
+        let prevY = midY;
+        let hasPrev = false;
         for (let px = 0; px < W; px++) {
-          // Only show incoming/outgoing ghost on the side that wraps around
-          const showGhost = activeHandle === 'loop' ? px < cx : px > cx;
-          if (!showGhost) continue;
-          const f0 = Math.floor(peerFrame + (px - cx) * samplesPerPx);
-          const f1 = Math.max(f0 + 1, Math.floor(peerFrame + (px + 1 - cx) * samplesPerPx));
-          let minV = 0, maxV = 0;
+          const f0 = Math.floor(targetFrame + (px - cx) * samplesPerPx);
+          const f1 = Math.max(f0 + 1, Math.floor(targetFrame + (px + 1 - cx) * samplesPerPx));
+          if (f1 <= 0 || f0 >= total) { hasPrev = false; continue; }
+
+          let minV = 1, maxV = -1;
           for (let f = Math.max(0, f0); f < Math.min(total, f1); f++) {
-            const v = mono[f];
+            const v = mono[f] * gainScale;
             if (v < minV) minV = v;
             if (v > maxV) maxV = v;
           }
-          const y0 = Math.floor(midY - maxV * (H * 0.42));
-          const y1 = Math.ceil(midY - minV * (H * 0.42));
-          if (px % 2 === 0) ctx.fillRect(px, y0, 1, Math.max(1, y1 - y0));
+          const yTop = Math.max(2, Math.min(H - 3, Math.floor(midY - Math.min(1, maxV) * (H * 0.43))));
+          const yBot = Math.max(2, Math.min(H - 3, Math.ceil(midY - Math.max(-1, minV) * (H * 0.43))));
+          const isActiveSide = activeHandle === 'end' ? px <= cx : px >= cx;
+
+          ctx.fillStyle = isActiveSide ? COL_PURE : COL_GRAY_HI;
+          ctx.fillRect(px, yTop, 1, Math.max(1, yBot - yTop + 1));
+          const curY = Math.round((yTop + yBot) * 0.5);
+          if (hasPrev && Math.abs(curY - prevY) > 1) {
+            ctx.fillRect(px, Math.min(curY, prevY), 1, Math.abs(curY - prevY));
+          }
+          prevY = curY;
+          hasPrev = true;
         }
-      }
+      } else {
+        // MUSICAL 2-BAR LOUPE (±1 BAR): dual-layer Peak halo + bright RMS loudness core
+        // normalized against the shared surrounding window so relative volume drops/entries jump right out!
+        const colStep = 2;
+        const binPeaks = [];
+        const binRms = [];
+        let maxRms = 0.015;
+        let leftRmsSum = 0, leftRmsCnt = 0;
+        let rightRmsSum = 0, rightRmsCnt = 0;
 
-      // Draw actual raw PCM sound wave centered at targetFrame!
-      const samplesPerPx = (halfSamples * 2) / W;
-      let prevCenterY = midY;
-
-      for (let px = 0; px < W; px++) {
-        const f0 = Math.floor(targetFrame + (px - cx) * samplesPerPx);
-        const f1 = Math.max(f0 + 1, Math.floor(targetFrame + (px + 1 - cx) * samplesPerPx));
-        let minV = 1, maxV = -1, any = false;
-        for (let f = Math.max(0, f0); f < Math.min(total, f1); f++) {
-          const v = mono[f];
-          if (v < minV) minV = v;
-          if (v > maxV) maxV = v;
-          any = true;
+        for (let px = 0; px < W; px += colStep) {
+          const f0 = Math.floor(targetFrame + (px - cx) * samplesPerPx);
+          const f1 = Math.max(f0 + 1, Math.floor(targetFrame + (px + colStep - cx) * samplesPerPx));
+          if (f1 <= 0 || f0 >= total) {
+            binPeaks.push(null);
+            binRms.push(null);
+            continue;
+          }
+          const c0 = Math.max(0, f0);
+          const c1 = Math.min(total, f1);
+          const stride = Math.max(1, Math.floor((c1 - c0) / 48));
+          let pk = 0, sumSq = 0, cnt = 0;
+          for (let f = c0; f < c1; f += stride) {
+            const v = mono[f];
+            const av = v < 0 ? -v : v;
+            if (av > pk) pk = av;
+            sumSq += v * v;
+            cnt++;
+          }
+          const rms = cnt > 0 ? Math.sqrt(sumSq / cnt) : 0;
+          if (rms > maxRms) maxRms = rms;
+          if (px < cx) { leftRmsSum += rms; leftRmsCnt++; }
+          else { rightRmsSum += rms; rightRmsCnt++; }
+          binPeaks.push(pk * gainScale);
+          binRms.push(rms);
         }
-        if (!any) { minV = 0; maxV = 0; }
 
-        const yTop = Math.floor(midY - maxV * (H * 0.43));
-        const yBot = Math.ceil(midY - minV * (H * 0.43));
-        const isActiveSide = activeHandle === 'end' ? px <= cx : px >= cx;
-
-        // Filled wave envelope
-        ctx.fillStyle = isActiveSide ? 'rgba(238, 238, 242, 0.35)' : 'rgba(136, 136, 142, 0.22)';
-        ctx.fillRect(px, yTop, 1, Math.max(1, yBot - yTop));
-
-        // Crisp 1px top/bottom wave contour
-        const curY = Math.round((yTop + yBot) * 0.5);
-        ctx.fillStyle = isActiveSide ? COL_PURE : COL_GRAY_HI;
-        ctx.fillRect(px, yTop, 1, 1);
-        ctx.fillRect(px, yBot, 1, 1);
-        if (px > 0 && Math.abs(curY - prevCenterY) > 1) {
-          const yMin = Math.min(curY, prevCenterY);
-          const yMax = Math.max(curY, prevCenterY);
-          ctx.fillRect(px, yMin, 1, yMax - yMin);
+        // Update right footer with crisp Left vs Right RMS dB readout so section volume contrast is numeric too!
+        if (this.loupeSnap) {
+          const toDb = (r) => r > 1e-4 ? `${(20 * Math.log10(r)).toFixed(0)}DB` : '-INF';
+          const lDb = leftRmsCnt > 0 ? toDb(leftRmsSum / leftRmsCnt) : 'START';
+          const rDb = rightRmsCnt > 0 ? toDb(rightRmsSum / rightRmsCnt) : 'END';
+          this.loupeSnap.textContent = `L ${lDb} | R ${rDb}`;
         }
-        prevCenterY = curY;
+
+        // Normalize RMS core against shared surrounding maxRms (gamma 1.35 accentuates kick & loudness drops!)
+        const invMaxRms = 1 / Math.max(0.015, maxRms);
+        for (let i = 0; i < binPeaks.length; i++) {
+          const pk = binPeaks[i];
+          if (pk == null) continue;
+          const px = i * colStep;
+          const isActiveSide = activeHandle === 'end' ? px <= cx : px >= cx;
+
+          const peakH = Math.max(2, Math.round((Math.min(1, pk) * (H * 0.88)) / 2) * 2);
+          const rmsNorm = Math.pow(Math.min(1, binRms[i] * invMaxRms), 1.35);
+          const rmsH = Math.max(2, Math.round((rmsNorm * (H * 0.82)) / 2) * 2);
+
+          // Dim peak envelope halo
+          ctx.fillStyle = isActiveSide ? '#44444a' : '#2d2d32';
+          ctx.fillRect(px, midY - Math.floor(peakH * 0.5), 1, peakH);
+
+          // Bright RMS loudness core (shows true section volume separation & beat transients!)
+          ctx.fillStyle = isActiveSide ? COL_PURE : '#a0a0a6';
+          ctx.fillRect(px, midY - Math.floor(rmsH * 0.5), 1, rmsH);
+        }
+
+        // Subtle OLED horizontal scanlines
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+        for (let py = 0; py < H; py += 3) ctx.fillRect(0, py, W, 1);
       }
 
       // Exact center cut beam (x = cx) + stepped pixel arrows top & bottom!
@@ -1308,12 +1421,14 @@
       ctx.fillRect(cx - 2, H - 4, 5, 2);
       ctx.fillRect(cx - 1, H - 6, 3, 2);
 
-      // Center zero-crossing sample dot
-      const sampleDotY = Math.round(midY - curSample * (H * 0.43));
-      ctx.fillStyle = COL_PURE;
-      ctx.fillRect(cx - 2, sampleDotY - 2, 5, 5);
-      ctx.fillStyle = COL_BG;
-      ctx.fillRect(cx - 1, sampleDotY - 1, 3, 3);
+      // Center zero-crossing dot in micro mode
+      if (isMicro) {
+        const sampleDotY = Math.round(midY - Math.max(-1, Math.min(1, curSample * gainScale)) * (H * 0.43));
+        ctx.fillStyle = COL_PURE;
+        ctx.fillRect(cx - 2, sampleDotY - 2, 5, 5);
+        ctx.fillStyle = COL_BG;
+        ctx.fillRect(cx - 1, sampleDotY - 1, 3, 3);
+      }
     }
   }
 
