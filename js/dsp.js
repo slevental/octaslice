@@ -622,17 +622,6 @@
       const offBeatSub = (stepSub[2] + stepSub[6] + stepSub[10] + stepSub[14]) * 0.25;
       const kickPulse = Math.max(0, onBeatSub - offBeatSub * 0.72);
 
-      // Build unified 21-dim 4-band + 16-step feature vector
-      const vec = new Float32Array(21);
-      vec[0] = sub * 3.0;
-      vec[1] = lowMid * 2.8;
-      vec[2] = hiMid * 2.8;
-      vec[3] = high * 2.8;
-      vec[4] = kickPulse * 4.0;
-      for (let step = 0; step < 16; step++) {
-        vec[5 + step] = stepSub[step] * 1.2 + stepMid[step] * 1.0 + stepHigh[step] * 1.1;
-      }
-
       bars.push({
         index: b,
         startFrame: Math.round(fStart),
@@ -644,107 +633,212 @@
         high,
         full,
         kickPulse,
-        vec,
+        stepSub,
+        stepMid,
+        stepHigh,
+        normBands: null,
+        vec: null,
       });
     }
 
-    // Compute track medians for relative classification
+    // Compute track medians & 75th percentiles across ALL 4 bands for perceptual band normalization
     const sortedSub = bars.map((b) => b.sub).sort((a, b) => a - b);
-    const sortedFull = bars.map((b) => b.full).sort((a, b) => a - b);
+    const sortedLowMid = bars.map((b) => b.lowMid).sort((a, b) => a - b);
+    const sortedHiMid = bars.map((b) => b.hiMid).sort((a, b) => a - b);
+    const sortedMid = bars.map((b) => b.mid).sort((a, b) => a - b);
     const sortedHigh = bars.map((b) => b.high).sort((a, b) => a - b);
+    const sortedFull = bars.map((b) => b.full).sort((a, b) => a - b);
     const sortedKick = bars.map((b) => b.kickPulse).sort((a, b) => a - b);
     const median = (arr) => arr[Math.floor(arr.length * 0.5)] || 1e-6;
     const p75 = (arr) => arr[Math.floor(arr.length * 0.75)] || 1e-6;
 
     const stats = {
       medSub: median(sortedSub),
+      medLowMid: median(sortedLowMid),
+      medHiMid: median(sortedHiMid),
       medFull: median(sortedFull),
       medHigh: median(sortedHigh),
       medKick: median(sortedKick),
       p75Full: p75(sortedFull),
       p75Sub: p75(sortedSub),
+      p75LowMid: p75(sortedLowMid),
+      p75HiMid: p75(sortedHiMid),
+      p75Mid: p75(sortedMid),
+      p75High: p75(sortedHigh),
+      p75Kick: p75(sortedKick),
     };
 
-    // Flag whether each bar has an active 4/4 kick
+    // Perceptual log-compressed band normalization so quiet high-frequency hats/rides/synths
+    // carry equal structural discrimination weight alongside loud sub-bass kicks!
+    const LOG4 = Math.log(4.0);
+    const scaleSub = Math.max(stats.p75Sub, 1e-4);
+    const scaleLowMid = Math.max(stats.p75LowMid, 1e-4);
+    const scaleHiMid = Math.max(stats.p75HiMid, 1e-4);
+    const scaleMid = Math.max(stats.p75Mid, 1e-4);
+    const scaleHigh = Math.max(stats.p75High, 1e-4);
+    const scaleKick = Math.max(stats.p75Kick, 1e-4);
+    const normBand = (v, s) => Math.log1p(3.0 * (v / s)) / LOG4;
+
+    // Flag whether each bar has an active 4/4 kick & assemble balanced 21-dim feature vector
     const kickThresh = Math.max(stats.medKick * 0.48, stats.medSub * 0.14);
     for (const bar of bars) {
       bar.hasKick = bar.kickPulse >= kickThresh && bar.sub >= stats.medSub * 0.45;
+
+      const nSub = normBand(bar.sub, scaleSub);
+      const nLowMid = normBand(bar.lowMid, scaleLowMid);
+      const nHiMid = normBand(bar.hiMid, scaleHiMid);
+      const nHigh = normBand(bar.high, scaleHigh);
+      const nKick = normBand(bar.kickPulse, scaleKick);
+      bar.normBands = [nSub, nLowMid, nHiMid, nHigh];
+
+      const vec = new Float32Array(21);
+      vec[0] = nSub * 2.2;
+      vec[1] = nLowMid * 2.2;
+      vec[2] = nHiMid * 2.5;
+      vec[3] = nHigh * 2.6;
+      vec[4] = nKick * 2.4;
+      for (let step = 0; step < 16; step++) {
+        vec[5 + step] =
+          normBand(bar.stepSub[step], scaleSub) * 0.7 +
+          normBand(bar.stepMid[step], scaleMid) * 0.8 +
+          normBand(bar.stepHigh[step], scaleHigh) * 0.9;
+      }
+      bar.vec = vec;
+      // Release temporary step arrays to keep memory light
+      bar.stepSub = null;
+      bar.stepMid = null;
+      bar.stepHigh = null;
     }
 
     return { bars, stats };
   }
 
   /**
-   * Cosine + amplitude-aware similarity between two bar feature vectors (returns 0..1).
+   * Cosine + L2 perceptual distance similarity between two bar feature vectors (returns 0..1).
+   * Responds cleanly to both timbral layer additions (hats/synths/claps) and overall loudness changes.
    */
   function barSimilarity(a, b) {
     const va = a.vec;
     const vb = b.vec;
-    let dot = 0, na = 0, nb = 0;
-    for (let i = 0; i < va.length; i++) {
-      dot += va[i] * vb[i];
-      na += va[i] * va[i];
-      nb += vb[i] * vb[i];
+    let dot = 0, na = 0, nb = 0, sqDiff = 0;
+    const dim = va.length;
+    for (let i = 0; i < dim; i++) {
+      const x = va[i];
+      const y = vb[i];
+      dot += x * y;
+      na += x * x;
+      nb += y * y;
+      const d = x - y;
+      sqDiff += d * d;
     }
     const denom = Math.sqrt(na * nb);
     if (denom < 1e-9) return 1.0;
     const cos = Math.max(0, dot / denom);
+    const rmsDiff = Math.sqrt(sqDiff / dim);
+    const l2Sim = Math.exp(-rmsDiff * 1.45);
 
-    // Also penalize large overall loudness mismatch (important for smooth loop seams!)
-    const maxMag = Math.max(Math.sqrt(na), Math.sqrt(nb), 1e-9);
-    const minMag = Math.min(Math.sqrt(na), Math.sqrt(nb));
-    const ampRatio = minMag / maxMag;
-
-    return cos * (0.45 + 0.55 * ampRatio);
+    return 0.42 * cos + 0.58 * l2Sim;
   }
 
   /**
-   * Foote Checkerboard Novelty curve over bars to pinpoint true musical section transitions.
+   * Multi-scale Foote Checkerboard Novelty + 4-band step contrast over bars
+   * to pinpoint ALL real musical section transitions (intros, hat/synth entries,
+   * breakdowns, drops, peaks, outros) without letting a single silence spike crush quieter changes.
    */
   function computeStructuralNovelty(bars) {
     const N = bars.length;
     const novelty = new Float32Array(N);
-    const L = Math.min(4, Math.max(2, Math.floor(N / 8)));
+    if (N < 6) return novelty;
 
-    // Precompute Gaussian weights for checkerboard kernel
-    const sigma = L * 0.65;
-    for (let i = L; i < N - L; i++) {
-      let within = 0;
-      let across = 0;
-      let wWithin = 0;
-      let wAcross = 0;
+    const evalScale = (L) => {
+      const out = new Float32Array(N);
+      if (N <= L * 2) return out;
+      const sigma = L * 0.65;
+      for (let i = L; i < N - L; i++) {
+        let within = 0;
+        let across = 0;
+        let wWithin = 0;
+        let wAcross = 0;
 
-      for (let p = -L; p < L; p++) {
-        for (let q = -L; q < L; q++) {
-          const w = Math.exp(-(p * p + q * q) / (2 * sigma * sigma));
-          const sim = barSimilarity(bars[i + p], bars[i + q]);
-          const sameSide = (p < 0 && q < 0) || (p >= 0 && q >= 0);
-          if (sameSide) {
-            within += w * sim;
-            wWithin += w;
-          } else {
-            across += w * sim;
-            wAcross += w;
+        for (let p = -L; p < L; p++) {
+          for (let q = -L; q < L; q++) {
+            const w = Math.exp(-(p * p + q * q) / (2 * sigma * sigma));
+            const sim = barSimilarity(bars[i + p], bars[i + q]);
+            const sameSide = (p < 0 && q < 0) || (p >= 0 && q >= 0);
+            if (sameSide) {
+              within += w * sim;
+              wWithin += w;
+            } else {
+              across += w * sim;
+              wAcross += w;
+            }
           }
         }
+        out[i] = Math.max(0, within / Math.max(1e-6, wWithin) - across / Math.max(1e-6, wAcross));
       }
+      return out;
+    };
 
-      const rawNov = Math.max(0, within / Math.max(1e-6, wWithin) - across / Math.max(1e-6, wAcross));
+    const Lshort = Math.min(4, Math.max(2, Math.floor(N / 8)));
+    const Llong = Math.min(8, Math.max(Lshort, Math.floor(N / 6)));
+    const novShort = evalScale(Lshort);
+    const novLong = Llong > Lshort ? evalScale(Llong) : novShort;
 
-      // Boost boundaries where the 4/4 kick drops out (breakdown) or slams back in (drop)!
+    const raw = new Float32Array(N);
+    const winStep = Math.min(4, Math.max(2, Math.floor(N / 12)));
+
+    for (let i = Lshort; i < N - Lshort; i++) {
+      const checker = 0.56 * novShort[i] + 0.44 * novLong[i];
+
+      // Explicit 4-band perceptual step contrast across boundary i:
+      // catches single-layer techno changes (e.g., hi-hats or synth entering over a steady 4/4 kick!)
+      const b0 = Math.max(0, i - winStep);
+      const b1 = Math.min(N, i + winStep);
+      const nBefore = i - b0;
+      const nAfter = b1 - i;
+      let maxBandStep = 0;
+      let sumBandStep = 0;
+      for (let k = 0; k < 4; k++) {
+        let avgB = 0, avgA = 0;
+        for (let j = b0; j < i; j++) avgB += bars[j].normBands[k];
+        for (let j = i; j < b1; j++) avgA += bars[j].normBands[k];
+        const diff = Math.abs(avgA / Math.max(1, nAfter) - avgB / Math.max(1, nBefore));
+        if (diff > maxBandStep) maxBandStep = diff;
+        sumBandStep += diff;
+      }
+      const bandContrast = 0.58 * maxBandStep + 0.42 * (sumBandStep * 0.25);
+
+      // Kick transition bonus (breakdown / drop) — balanced so it doesn't drown out hat/synth entries
       const kickBefore =
         (bars[i - 1].hasKick ? 0.6 : 0) + (i >= 2 && bars[i - 2].hasKick ? 0.4 : 0);
       const kickAfter =
         (bars[i].hasKick ? 0.6 : 0) + (i + 1 < N && bars[i + 1].hasKick ? 0.4 : 0);
       const kickTransition = Math.abs(kickAfter - kickBefore);
 
-      // Phrase-alignment bonus (techno transitions occur strongly on multiples of 4 or 8 bars)
-      const phraseBonus = i % 8 === 0 ? 1.32 : i % 4 === 0 ? 1.16 : i % 2 === 0 ? 0.92 : 0.68;
+      // Phrase-alignment weighting (techno transitions land strongly on 4-bar / 8-bar downbeats)
+      const phraseBonus = i % 8 === 0 ? 1.38 : i % 4 === 0 ? 1.24 : i % 2 === 0 ? 0.78 : 0.48;
 
-      novelty[i] = (rawNov + kickTransition * 0.28) * phraseBonus;
+      raw[i] = (checker * 1.15 + bandContrast * 0.42 + kickTransition * 0.16) * phraseBonus;
     }
 
-    normalizePositive(novelty);
+    // Robust peak-based normalization: normalize against the 78th percentile of local peaks
+    // (floored at 0.12 so flat/constant tracks don't amplify noise) so ONE massive silence breakdown
+    // NEVER crushes all genuine layer entries across the rest of the track!
+    const peaks = [];
+    for (let i = Lshort; i < N - Lshort; i++) {
+      if (raw[i] > 0.02 && raw[i] >= raw[i - 1] && raw[i] >= raw[i + 1]) {
+        peaks.push(raw[i]);
+      }
+    }
+    peaks.sort((a, b) => a - b);
+    const pRef = peaks.length >= 3
+      ? peaks[Math.min(peaks.length - 1, Math.floor(peaks.length * 0.78))]
+      : (peaks.length ? peaks[peaks.length - 1] : 0.2);
+    const scale = Math.max(0.12, pRef * 1.28);
+
+    for (let i = 0; i < N; i++) {
+      novelty[i] = Math.min(1.0, raw[i] / scale);
+    }
     return novelty;
   }
 
@@ -1011,15 +1105,14 @@
     const sensNorm = sensitivity / 100; // 0.05 .. 1.0
     const isContiguous = strategy !== 'loops';
 
-    // Map sensitivity to novelty threshold
-    const novThreshold = Math.max(0.025, 0.36 * Math.pow(1 - sensNorm, 1.45) + 0.02);
+    // Map sensitivity to novelty threshold (works with robust peak-normalized novelty)
+    const novThreshold = Math.max(0.08, 0.54 * Math.pow(1 - sensNorm, 1.35) + 0.08);
 
-    // Minimum section spacing respects minLoopBars
-    const spacingMult = minLoopBars >= 8 ? 1.0 : (1.35 - 0.35 * sensNorm);
-    const baseMinSpacing = Math.max(
-      minLoopBars,
-      strategy === 'dense' ? minLoopBars : Math.round(minLoopBars * spacingMult)
-    );
+    // Minimum section spacing respects musical powers-of-two multiples of minLoopBars
+    // (never odd/6-bar spacing like 5 or 6 that forces boundaries off 4/8-bar DJ phrases!)
+    const baseMinSpacing = strategy === 'dense'
+      ? minLoopBars
+      : (minLoopBars <= 4 && sensNorm < 0.65 ? minLoopBars * 2 : minLoopBars);
 
     const maxAllowedSlices = targetSliceCount > 0
       ? Math.min(64, Math.max(2, targetSliceCount))
@@ -1145,7 +1238,8 @@
         if (isUnstableBuild) {
           let bestB = curB;
           let bestGain = 0;
-          for (const shift of [4, 2]) {
+          const pullShifts = minLoopBars >= 4 ? [4] : [4, 2];
+          for (const shift of pullShifts) {
             const candB = curB - shift;
             if (candB - prevStart < minLoopBars) continue;
             if (nextEnd - candB < minLoopBars) continue;
@@ -1164,11 +1258,12 @@
     }
 
     // 3. Deduplication pass:
-    // In Contiguous mode with 'adjacent' (Skip Similar), MERGE similar adjacent sections
-    // by removing the redundant boundary so 100% of the track stays continuously covered!
+    // In Contiguous mode with 'adjacent' (Skip Similar), MERGE truly redundant boundaries
+    // by comparing the bars immediately BEFORE vs AFTER the boundary `midB` (NOT `prevTail` vs `nextTail`,
+    // which would erase real breakdowns/drops when both ends of a long section return to the groove!).
     const maxAllowedSim = distinctMode === 'off'
       ? 1.01
-      : Math.min(0.975, 0.79 + sensNorm * 0.19);
+      : Math.min(0.975, 0.84 + sensNorm * 0.125);
 
     if (isContiguous && distinctMode === 'adjacent' && boundaries.length > 1) {
       let merged = true;
@@ -1179,13 +1274,16 @@
           const midB = boundaries[i];
           const nextEnd = i + 1 < boundaries.length ? boundaries[i + 1] : N;
 
-          const prevTail = chooseTailLoop(prevStart, midB);
-          const nextTail = chooseTailLoop(midB, nextEnd);
-          const pA = meanLoopProfile(bars, prevTail.loopBar, prevTail.endBar);
-          const pB = meanLoopProfile(bars, nextTail.loopBar, nextTail.endBar);
-          const sim = loopProfileSimilarity(pA, pB);
+          const winBefore = Math.min(8, midB - prevStart);
+          const winAfter = Math.min(8, nextEnd - midB);
+          const pBefore = meanLoopProfile(bars, midB - winBefore, midB);
+          const pAfter = meanLoopProfile(bars, midB, midB + winAfter);
 
-          if (sim > maxAllowedSim) {
+          // Never erase a boundary where the 4/4 kick enters or drops out
+          if (Math.abs(pBefore.kickFrac - pAfter.kickFrac) >= 0.35) continue;
+
+          const boundarySim = loopProfileSimilarity(pBefore, pAfter);
+          if (boundarySim > maxAllowedSim) {
             // Merge section i into section i-1 -> zero gaps, 100% track coverage preserved!
             boundaries.splice(i, 1);
             merged = true;

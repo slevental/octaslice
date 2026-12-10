@@ -43,7 +43,7 @@
         const s = track.slices[idx];
         recomputeSliceMetadata(track, s);
         if (engine.state.playing && engine.state.sliceIndex === idx) {
-          engine.updateActiveLoopBounds(s);
+          engine.updateActiveLoopBounds(s, track);
         }
         renderInspector();
         if (isFinal) {
@@ -53,7 +53,7 @@
       },
       onRulerClick: (frame) => {
         const track = getActiveTrack();
-        if (track) engine.playFreeFrom(track, frame);
+        if (track) engine.seekToFrame(track, frame, state.selectedSliceIndex);
       },
       onAddSliceAtFrame: (frame) => {
         addSliceAtFrame(frame);
@@ -381,7 +381,7 @@
 
     recomputeSliceMetadata(track, s);
     if (engine.state.playing && engine.state.sliceIndex === state.selectedSliceIndex) {
-      engine.updateActiveLoopBounds(s);
+      engine.updateActiveLoopBounds(s, track);
     }
     waveView.render();
     renderPads();
@@ -408,7 +408,7 @@
 
     recomputeSliceMetadata(track, s);
     if (engine.state.playing && engine.state.sliceIndex === state.selectedSliceIndex) {
-      engine.updateActiveLoopBounds(s);
+      engine.updateActiveLoopBounds(s, track);
     }
     waveView.render();
     renderPads();
@@ -1088,6 +1088,9 @@
       const s = getSelectedSlice();
       if (!track || !s) return;
       s.loopEnabled = !s.loopEnabled;
+      if (engine.state.playing && engine.state.sliceIndex === state.selectedSliceIndex) {
+        engine.updateActiveLoopBounds(s, track);
+      }
       waveView.render();
       renderPads();
       renderInspector();
@@ -1108,7 +1111,13 @@
     });
     $('otLoop').addEventListener('change', (e) => {
       const track = getActiveTrack();
-      if (track) { track.ot.loop = parseInt(e.target.value, 10); renderInspector(); }
+      if (track) {
+        track.ot.loop = parseInt(e.target.value, 10);
+        if (engine.state.playing && engine.state.sliceIndex >= 0 && track.slices[engine.state.sliceIndex]) {
+          engine.updateActiveLoopBounds(track.slices[engine.state.sliceIndex], track);
+        }
+        renderInspector();
+      }
     });
     $('otGain').addEventListener('change', (e) => {
       const track = getActiveTrack();

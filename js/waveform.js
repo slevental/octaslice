@@ -230,6 +230,7 @@
 
         if (y <= RULER_H) {
           const f = this.xToFrame(x, w);
+          this.drag = { type: 'ruler', width: w, lastSeekMs: performance.now(), lastFrame: f };
           if (this.cb.onRulerClick) this.cb.onRulerClick(f);
           return;
         }
@@ -325,6 +326,18 @@
           return;
         }
 
+        if (this.drag.type === 'ruler') {
+          const clampedX = Math.max(0, Math.min(rect.width, x));
+          const f = this.xToFrame(clampedX, rect.width);
+          this.drag.lastFrame = f;
+          const now = performance.now();
+          if (now - this.drag.lastSeekMs >= 85) {
+            this.drag.lastSeekMs = now;
+            if (this.cb.onRulerClick) this.cb.onRulerClick(f);
+          }
+          return;
+        }
+
         if (this.drag.type === 'pan') {
           const dx = (x - this.drag.startX) / this.drag.width;
           const span = this.drag.origViewEnd - this.drag.origViewStart;
@@ -383,9 +396,14 @@
       window.addEventListener('mouseup', () => {
         if (this.drag) {
           const wasSlice = ['start', 'loop', 'end'].includes(this.drag.type);
+          const wasRuler = this.drag.type === 'ruler';
+          const lastRulerFrame = this.drag.lastFrame;
           const idx = this.drag.sliceIndex;
           this.drag = null;
           this._hideLoupe();
+          if (wasRuler && lastRulerFrame != null && this.cb.onRulerClick) {
+            this.cb.onRulerClick(lastRulerFrame);
+          }
           if (wasSlice && this.cb.onSliceMutated) {
             this.cb.onSliceMutated(idx, true);
           }
@@ -470,6 +488,7 @@
         if (y <= RULER_H + 4) {
           e.preventDefault();
           const f = this.xToFrame(x, w);
+          this.drag = { type: 'ruler', width: w, lastSeekMs: performance.now(), lastFrame: f };
           if (this.cb.onRulerClick) this.cb.onRulerClick(f);
           return;
         }
@@ -543,6 +562,18 @@
         e.preventDefault();
         const t = e.touches[0];
         const x = t.clientX - rect.left;
+
+        if (this.drag.type === 'ruler') {
+          const clampedX = Math.max(0, Math.min(rect.width, x));
+          const f = this.xToFrame(clampedX, rect.width);
+          this.drag.lastFrame = f;
+          const now = performance.now();
+          if (now - this.drag.lastSeekMs >= 85) {
+            this.drag.lastSeekMs = now;
+            if (this.cb.onRulerClick) this.cb.onRulerClick(f);
+          }
+          return;
+        }
 
         if (this.drag.type === 'pan') {
           const dx = (x - this.drag.startX) / this.drag.width;

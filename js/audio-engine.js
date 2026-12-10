@@ -484,9 +484,82 @@
     }
 
     /**
-     * Play raw audio linearly from any frame position on the waveform.
+     * Seek playback to any frame position while ALWAYS obeying slice loop traps.
+     * Finds the slice containing `framePos` (or the next slice ahead if in a gap),
+     * starts playing from `framePos`, and locks into `[slice.loop, slice.end)` unless
+     * `EXIT LOOP ▶` is explicitly triggered (or loop is turned off for that slice/track).
      */
-    playFreeFrom(track, framePos) {
+    seekToFrame(track, framePos, preferredSliceIndex) {
+      if (!track) return;
+      const slices = track.slices || [];
+      if (!slices.length) {
+        this._playRawLinearFrom(track, framePos);
+        return;
+      }
+
+      const clampedFrame = Math.max(0, Math.min(track.totalFrames - 512, Math.floor(framePos)));
+
+      // 1. Prefer the currently selected slice if the click falls inside it (handles overlapping slices cleanly)
+      let targetIdx = -1;
+      if (
+        typeof preferredSliceIndex === 'number' &&
+        preferredSliceIndex >= 0 &&
+        preferredSliceIndex < slices.length
+      ) {
+        const pref = slices[preferredSliceIndex];
+        if (clampedFrame >= pref.start && clampedFrame < pref.end) {
+          targetIdx = preferredSliceIndex;
+        }
+      }
+
+      // 2. Otherwise pick the slice containing clampedFrame
+      if (targetIdx < 0) {
+        for (let i = 0; i < slices.length; i++) {
+          if (clampedFrame >= slices[i].start && clampedFrame < slices[i].end) {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+
+      // 3. If clicked in a gap (e.g., Pure Loops S=L mode), target the next slice ahead so playback traps into it!
+      if (targetIdx < 0) {
+        for (let i = 0; i < slices.length; i++) {
+          if (clampedFrame < slices[i].end) {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+
+      // 4. If clicked at/after the final slice's End, stay inside the final slice's loop rather than escaping
+      if (targetIdx < 0) {
+        targetIdx = slices.length - 1;
+      }
+
+      const slice = slices[targetIdx];
+      const ctx = this.ensureContext();
+      const buffer = this.loadTrackBuffer(track);
+      const loopEnabled = track.ot.loop !== 0 && slice.loopEnabled !== false && slice.loop < slice.end;
+
+      // Ensure offsetFrame is strictly before slice.end so AudioBufferSourceNode always obeys the loop trap
+      let offsetFrame = clampedFrame;
+      if (offsetFrame >= slice.end - 256) {
+        offsetFrame = loopEnabled ? slice.loop : slice.start;
+      }
+      offsetFrame = Math.max(0, Math.min(slice.end - 64, offsetFrame));
+
+      this._startSliceNow(track, buffer, targetIdx, slice, offsetFrame, loopEnabled, ctx.currentTime + 0.01);
+    }
+
+    /**
+     * Backwards-compatible alias — always enforces slice loop traps via seekToFrame.
+     */
+    playFreeFrom(track, framePos, preferredSliceIndex) {
+      return this.seekToFrame(track, framePos, preferredSliceIndex);
+    }
+
+    _playRawLinearFrom(track, framePos) {
       if (!track) return;
       const ctx = this.ensureContext();
       const buffer = this.loadTrackBuffer(track);
@@ -526,6 +599,7 @@
         mode: 'free',
         sliceIndex: -1,
         queuedSliceIndex: -1,
+        exitingLoop: false,
         startCtxTime: startWhen,
         startFrame,
         loopFrame: startFrame,
@@ -539,14 +613,47 @@
     }
 
     /**
-     * Live-update loopStart / loopEnd while a slice is playing (for instant interactive dragging!).
+     * Live-update loopStart / loopEnd / loopEnabled while a slice is playing
+     * (for instant interactive dragging without escaping the loop or desyncing the playhead!).
      */
-    updateActiveLoopBounds(slice) {
+    updateActiveLoopBounds(slice, track) {
       if (!this.state.playing || !this.activeSource || this.state.mode !== 'slice') return;
+      if (this.state.exitingLoop) return;
       const sr = this.state.sampleRate;
-      if (this.state.loopEnabled && slice.loopEnabled !== false && slice.loop < slice.end) {
+      const curPos = this.getPlayheadInfo();
+      const trackAllowsLoop = !track || track.ot.loop !== 0;
+      const shouldLoop = trackAllowsLoop && slice.loopEnabled !== false && slice.loop < slice.end;
+
+      if (shouldLoop) {
+        const needsReanchor =
+          !this.state.loopEnabled ||
+          curPos.frame >= slice.end - 256 ||
+          (curPos.loopCount >= 2 && (slice.loop !== this.state.loopFrame || slice.end !== this.state.endFrame));
+
+        if (needsReanchor && track) {
+          const buffer = this.loadTrackBuffer(track);
+          const safeFrame = curPos.frame >= slice.end - 256 ? slice.loop : curPos.frame;
+          this._startSliceNow(
+            track,
+            buffer,
+            this.state.sliceIndex,
+            slice,
+            Math.max(0, Math.min(slice.end - 64, Math.floor(safeFrame))),
+            true,
+            this.ctx.currentTime + 0.006
+          );
+          return;
+        }
+
+        this.activeSource.loop = true;
         this.activeSource.loopStart = slice.loop / sr;
         this.activeSource.loopEnd = slice.end / sr;
+        this.state.loopFrame = slice.loop;
+        this.state.endFrame = slice.end;
+        this.state.loopEnabled = true;
+      } else {
+        this.activeSource.loop = false;
+        this.state.loopEnabled = false;
         this.state.loopFrame = slice.loop;
         this.state.endFrame = slice.end;
       }
