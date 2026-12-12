@@ -49,25 +49,41 @@
 
   // Authentic Elektron Octatrack Trig Quantize byte encoding
   const TRIG_QUANTIZE_TABLE = [
-    { byte: 0xFF, label: 'Direct (Off)' },
-    { byte: 0x00, label: 'Pattern Length' },
-    { byte: 0x01, label: '1 Step' },
-    { byte: 0x02, label: '2 Steps' },
-    { byte: 0x03, label: '3 Steps' },
-    { byte: 0x04, label: '4 Steps (1 Beat)' },
-    { byte: 0x05, label: '6 Steps' },
-    { byte: 0x06, label: '8 Steps (1/2 Bar)' },
-    { byte: 0x07, label: '12 Steps' },
-    { byte: 0x08, label: '16 Steps (1 Bar)' },
-    { byte: 0x09, label: '24 Steps' },
-    { byte: 0x0A, label: '32 Steps (2 Bars)' },
-    { byte: 0x0B, label: '48 Steps' },
-    { byte: 0x0C, label: '64 Steps (4 Bars)' },
-    { byte: 0x0D, label: '96 Steps' },
-    { byte: 0x0E, label: '128 Steps (8 Bars)' },
-    { byte: 0x0F, label: '192 Steps' },
-    { byte: 0x10, label: '256 Steps (16 Bars)' },
+    { byte: 0xFF, steps: 0, short: 'DIRECT', label: 'Direct (Off)' },
+    { byte: 0x00, steps: 64, short: 'PLEN', label: 'Pattern Length' },
+    { byte: 0x01, steps: 1, short: '1 ST', label: '1 Step' },
+    { byte: 0x02, steps: 2, short: '2 ST', label: '2 Steps' },
+    { byte: 0x03, steps: 3, short: '3 ST', label: '3 Steps' },
+    { byte: 0x04, steps: 4, short: '1/4B', label: '4 Steps (1 Beat)' },
+    { byte: 0x05, steps: 6, short: '6 ST', label: '6 Steps' },
+    { byte: 0x06, steps: 8, short: '1/2B', label: '8 Steps (1/2 Bar)' },
+    { byte: 0x07, steps: 12, short: '12 ST', label: '12 Steps' },
+    { byte: 0x08, steps: 16, short: '1B', label: '16 Steps (1 Bar)' },
+    { byte: 0x09, steps: 24, short: '1.5B', label: '24 Steps' },
+    { byte: 0x0A, steps: 32, short: '2B', label: '32 Steps (2 Bars)' },
+    { byte: 0x0B, steps: 48, short: '3B', label: '48 Steps' },
+    { byte: 0x0C, steps: 64, short: '4B', label: '64 Steps (4 Bars)' },
+    { byte: 0x0D, steps: 96, short: '6B', label: '96 Steps' },
+    { byte: 0x0E, steps: 128, short: '8B', label: '128 Steps (8 Bars)' },
+    { byte: 0x0F, steps: 192, short: '12B', label: '192 Steps' },
+    { byte: 0x10, steps: 256, short: '16B', label: '256 Steps (16 Bars)' },
   ];
+
+  function getQuantizeEntry(byte) {
+    return TRIG_QUANTIZE_TABLE.find((e) => e.byte === byte) || TRIG_QUANTIZE_TABLE[9]; // default 16 Steps (1B)
+  }
+
+  function quantizeByteToSteps(byte) {
+    return getQuantizeEntry(byte).steps;
+  }
+
+  function quantizeShortLabel(byte) {
+    return getQuantizeEntry(byte).short;
+  }
+
+  function quantizeLabel(byte) {
+    return getQuantizeEntry(byte).label;
+  }
 
   /**
    * Compute Octatrack 16-bit checksum: sum of bytes [16 .. 829] mod 65536.
@@ -285,6 +301,10 @@
     STRETCH_MODE,
     LOOP_MODE,
     TRIG_QUANTIZE_TABLE,
+    getQuantizeEntry,
+    quantizeByteToSteps,
+    quantizeShortLabel,
+    quantizeLabel,
     computeChecksum,
     dbToOtGain,
     otGainToDb,

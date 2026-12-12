@@ -42,6 +42,7 @@
       };
 
       this.quantize1Bar = true;
+      this.quantizeSteps = 16; // Synced to active track's .ot TRIG QUANTIZE (16=1B, 64=4B, 128=8B, 0=Direct)
       this.volume = 0.9;
       this.onStateChange = null;
 
@@ -302,7 +303,8 @@
       const buffer = this.loadTrackBuffer(track);
       const sr = track.sampleRate;
 
-      const forceImmediate = !!options.immediate || !this.quantize1Bar || !this.state.playing || this.state.mode !== 'slice';
+      const activeQuantSteps = this.quantize1Bar ? Math.max(0, this.quantizeSteps || 0) : 0;
+      const forceImmediate = !!options.immediate || activeQuantSteps <= 0 || !this.state.playing || this.state.mode !== 'slice';
       const loopEnabled = track.ot.loop !== 0 && slice.loopEnabled !== false && slice.loop < slice.end;
 
       const offsetFrame = options.auditionSeam
@@ -314,30 +316,30 @@
         return;
       }
 
-      // Quantized 1-Bar launch: compute exact remaining time until next bar boundary!
+      // Quantized launch matching Octatrack's .ot TRIG QUANTIZE (e.g. 16 steps = 1B, 64 steps = 4B, 128 steps = 8B)
       const pos = this.getPlayheadInfo();
       const barFrames = track.grid ? track.grid.barFrames : (60 * 4 * sr) / track.bpm;
-      const loopLen = Math.max(1, this.state.endFrame - this.state.loopFrame);
+      const quantFrames = Math.max(barFrames / 16, (activeQuantSteps / 16) * barFrames);
       const currentFrame = pos.frame;
 
-      // Distance inside current bar relative to slice's loop/start anchor
+      // Distance inside current quantize period relative to slice's loop/start anchor
       const anchor = pos.inLoop ? this.state.loopFrame : this.state.startFrame;
       const elapsedInAnchor = Math.max(0, currentFrame - anchor);
-      const fracInBar = (elapsedInAnchor % barFrames) / barFrames;
-      let framesUntilBar = (1 - fracInBar) * barFrames;
-      // If we are within 20ms of the boundary, jump to the boundary after that to prevent jitter
-      if (framesUntilBar < sr * 0.025) {
-        framesUntilBar += barFrames;
+      const fracInQuant = (elapsedInAnchor % quantFrames) / quantFrames;
+      let framesUntilSwitch = (1 - fracInQuant) * quantFrames;
+      // If we are within 25ms of the boundary, jump to the boundary after that to prevent jitter
+      if (framesUntilSwitch < sr * 0.025) {
+        framesUntilSwitch += quantFrames;
       }
-      // Also cap at loop end if closer
-      if (this.state.loopEnabled && this.state.endFrame > currentFrame) {
-        const framesToLoopEnd = this.state.endFrame - currentFrame;
-        if (framesToLoopEnd < framesUntilBar && framesToLoopEnd >= sr * 0.025 && framesToLoopEnd <= barFrames * 1.05) {
-          framesUntilBar = framesToLoopEnd;
+      // Cap at loop/slice End if it occurs at or before the quantize boundary (exact loop-end switch!)
+      if (this.state.endFrame > currentFrame) {
+        const framesToEnd = this.state.endFrame - currentFrame;
+        if (framesToEnd < framesUntilSwitch && framesToEnd >= sr * 0.025 && framesToEnd <= quantFrames * 1.05) {
+          framesUntilSwitch = framesToEnd;
         }
       }
 
-      const waitSec = framesUntilBar / sr;
+      const waitSec = framesUntilSwitch / sr;
       const launchCtxTime = ctx.currentTime + waitSec;
 
       this.clearQueued();

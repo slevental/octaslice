@@ -1171,10 +1171,10 @@ button.slice-pad.playing-loop:hover:not(:disabled) {
 }
 
 .inspector-body {
-  padding: 9px 16px 10px;
+  padding: 7px 16px 8px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 5px;
 }
 
 .insp-title-row {
@@ -1304,16 +1304,61 @@ button.slice-pad.playing-loop:hover:not(:disabled) {
 .ot-attrs-box {
   background: var(--surface);
   border: 1px solid var(--border-dim);
-  padding: 9px 12px;
+  padding: 6px 10px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 4px;
 }
 
 .ot-attrs-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px 12px;
+  gap: 4px 10px;
+}
+
+.ot-attrs-grid select {
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.ot-queue-presets {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-dim);
+}
+
+.ot-preset-btns {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+
+.ot-preset-btns .btn-sm {
+  padding: 3px 6px;
+  font-size: 8.5px;
+}
+
+.ot-preset-btns .btn-sm.active,
+.ot-preset-btns .btn-sm.active:hover {
+  background: var(--ink);
+  color: var(--black);
+  border-color: var(--ink);
+}
+
+.ot-hw-hint {
+  font-family: var(--font-pixel);
+  font-size: 8px;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  padding-top: 3px;
+  border-top: 1px dotted var(--border-dim);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ot-field {

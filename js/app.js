@@ -270,6 +270,7 @@
     $('otLoop').value = String(track.ot.loop);
     $('otGain').value = String(track.ot.gainDb);
     $('otQuantize').value = String(track.ot.quantize);
+    syncEngineQuantizeFromTrack(track);
 
     waveView.setTrack(track, 0);
     renderTrackList();
@@ -277,6 +278,55 @@
     renderInspector();
     updateTransportUi();
     updateExportButtons();
+  }
+
+  function syncEngineQuantizeFromTrack(track) {
+    if (!track) return;
+    const steps = OctaSlice.ot.quantizeByteToSteps(track.ot.quantize);
+    engine.quantizeSteps = steps;
+    engine.quantize1Bar = steps > 0;
+  }
+
+  function applyOtQueuePreset(preset) {
+    const track = getActiveTrack();
+    if (!track) return;
+
+    let needReslice = false;
+    let label = '';
+
+    if (preset === '4b_exact') {
+      track.ot.quantize = 0x0C; // 64 Steps (4 Bars)
+      $('selectMinLoopBars').value = '4';
+      $('selectLoopSpan').value = 'exact';
+      needReslice = true;
+      label = '4B LOOP preset: Exact 4-bar loops + 64-step (4B) Trig Quantize';
+    } else if (preset === '8b_exact') {
+      track.ot.quantize = 0x0E; // 128 Steps (8 Bars)
+      $('selectMinLoopBars').value = '8';
+      $('selectLoopSpan').value = 'exact';
+      needReslice = true;
+      label = '8B LOOP preset: Exact 8-bar loops + 128-step (8B) Trig Quantize';
+    } else if (preset === '4b_auto') {
+      track.ot.quantize = 0x0C; // 64 Steps (4 Bars)
+      $('selectMinLoopBars').value = '4';
+      $('selectLoopSpan').value = 'auto';
+      needReslice = true;
+      label = '4B AUTO preset: 4B–8B loops + 64-step (4B) Trig Quantize';
+    } else if (preset === '1b_dj') {
+      track.ot.quantize = 0x08; // 16 Steps (1 Bar)
+      label = '1B DJ preset: 16-step (1B) Trig Quantize';
+    }
+
+    $('otQuantize').value = String(track.ot.quantize);
+    syncEngineQuantizeFromTrack(track);
+
+    if (needReslice) {
+      resliceActiveTrack(false);
+    } else {
+      renderInspector();
+      updateTransportUi();
+    }
+    showToast(label);
   }
 
   function removeTrack(trackId) {
@@ -512,12 +562,16 @@
       `Generated: ${new Date().toISOString()}`,
       `Tracks: ${tracks.length} | Format: 44.1 kHz PCM WAV + 832-byte DPS1 SMPA .ot`,
       '',
-      'OCTATRACK SETUP TIP:',
+      'OCTATRACK SETUP & QUEUED SWITCHING TIP:',
       '  1. Copy all .wav and matching .ot files into your Octatrack AUDIO folder.',
       '  2. Load a track into a Static Slot (SRC -> Slot List).',
       '  3. Press SRC Setup -> set SLIC = ON, LOOP = AUTO (or ON), LEN = SLICE.',
-      '  4. Press FUNC + DOWN -> SLICE trig mode to play & progress slices live!',
-      '     Each slice plays Start -> Loop -> End, then seamlessly loops Loop -> End.',
+      '  4. Press PLAY on the OT sequencer (required for QUANTIZED TRIG to queue!).',
+      '  5. Press FUNC + DOWN -> SLICE trig mode to play & queue next slices live.',
+      '     Each looped slice plays Start -> Loop -> End and traps in Loop -> End;',
+      '     1-SHOT slices (0xFFFFFFFF) play Start -> End once (ideal for buildups).',
+      '  6. Tip: Match Exact 4B/8B loops with 64/128-step Q-Trig for dead-on loop-end',
+      '     switches, OR use an armed One-Shot Trig on Step 1 (FUNC+TRIG 1 + YES).',
       '--------------------------------------------------------------------------------',
       '',
     ];
@@ -525,8 +579,9 @@
     tracks.forEach((t, ti) => {
       const baseName = formatExportBaseName(t, ti, prefixSlots);
       const ot = buildTrackOt(t);
+      const qTxt = OctaSlice.ot.quantizeLabel(t.ot.quantize);
       lines.push(`[SLOT ${String(ti + 1).padStart(2, '0')}] ${baseName}.wav (+ .ot, CHK ${ot.checksumHex})`);
-      lines.push(`  BPM: ${t.bpm} | Duration: ${formatTime(t.duration)} | Slices: ${t.slices.length} | Stretch: ${stretchLabel(t.ot.stretch)} | Loop: ${loopLabel(t.ot.loop)}`);
+      lines.push(`  BPM: ${t.bpm} | Duration: ${formatTime(t.duration)} | Slices: ${t.slices.length} | Stretch: ${stretchLabel(t.ot.stretch)} | Loop: ${loopLabel(t.ot.loop)} | Q-Trig: ${qTxt}`);
       t.slices.forEach((s, si) => {
         const barF = t.grid.barFrames;
         const leadB = Math.round(((s.loop - s.start) / barF) * 10) / 10;
@@ -836,6 +891,19 @@
       compat.className = 'pill warn';
     }
 
+    // Highlight matching Octatrack Queue preset button
+    const minB = Number(track.analysisOptions.minLoopBars || 4);
+    const spanMode = track.analysisOptions.loopSpanMode || 'auto';
+    const qByte = track.ot.quantize;
+    const activePreset =
+      qByte === 0x0C && minB === 4 && spanMode === 'exact' ? '4b_exact' :
+      qByte === 0x0E && minB === 8 && spanMode === 'exact' ? '8b_exact' :
+      qByte === 0x0C && minB === 4 && spanMode === 'auto' ? '4b_auto' :
+      qByte === 0x08 ? '1b_dj' : '';
+    document.querySelectorAll('[data-ot-queue]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-ot-queue') === activePreset);
+    });
+
     // Live 832-byte .ot verification readout
     const ot = buildTrackOt(track);
     $('otMetaSummary').textContent = `832 B binary · ${ot.sliceCount} slices · ${track.bpm} BPM`;
@@ -863,8 +931,12 @@
       ? (nextIdx >= 0 ? `EXIT → S${String(nextIdx + 1).padStart(2, '0')}` : 'EXIT → END')
       : 'EXIT LOOP ▶';
 
-    $('btnQuantLaunch').classList.toggle('active', engine.quantize1Bar);
-    $('btnQuantLaunch').textContent = engine.quantize1Bar ? 'QUANT 1B' : 'DIRECT';
+    const qShort = track ? OctaSlice.ot.quantizeShortLabel(track.ot.quantize) : '1B';
+    const quantActive = engine.quantize1Bar && engine.quantizeSteps > 0;
+    $('btnQuantLaunch').classList.toggle('active', quantActive);
+    $('btnQuantLaunch').textContent = quantActive
+      ? (qShort === 'DIRECT' ? 'QUANT 1B' : `QUANT ${qShort}`)
+      : 'DIRECT';
   }
 
   function updateExportButtons() {
@@ -1026,9 +1098,18 @@
     $('btnInspectorAudition').addEventListener('click', doAuditionSeam);
 
     $('btnQuantLaunch').addEventListener('click', () => {
-      engine.quantize1Bar = !engine.quantize1Bar;
+      const track = getActiveTrack();
+      if (engine.quantize1Bar && engine.quantizeSteps > 0) {
+        engine.quantize1Bar = false;
+      } else {
+        engine.quantize1Bar = true;
+        if (engine.quantizeSteps <= 0) engine.quantizeSteps = 16;
+      }
       updateTransportUi();
-      showToast(engine.quantize1Bar ? 'Live trigger quantized to 1-Bar boundary' : 'Direct instant slice triggering');
+      const qShort = track && engine.quantizeSteps === OctaSlice.ot.quantizeByteToSteps(track.ot.quantize)
+        ? OctaSlice.ot.quantizeLabel(track.ot.quantize)
+        : '16 Steps (1 Bar)';
+      showToast(engine.quantize1Bar ? `Live trigger quantized: ${qShort}` : 'Direct instant slice triggering');
     });
 
     // Track toolbar controls
@@ -1151,7 +1232,16 @@
     });
     $('otQuantize').addEventListener('change', (e) => {
       const track = getActiveTrack();
-      if (track) { track.ot.quantize = parseInt(e.target.value, 10); renderInspector(); }
+      if (track) {
+        track.ot.quantize = parseInt(e.target.value, 10);
+        syncEngineQuantizeFromTrack(track);
+        renderInspector();
+        updateTransportUi();
+      }
+    });
+
+    document.querySelectorAll('[data-ot-queue]').forEach((btn) => {
+      btn.addEventListener('click', () => applyOtQueuePreset(btn.getAttribute('data-ot-queue')));
     });
 
     $('btnApplyAttrsAll').addEventListener('click', () => {
