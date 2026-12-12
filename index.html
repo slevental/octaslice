@@ -418,8 +418,8 @@
                       <select id="otQuantize"></select>
                     </div>
                   </div>
-                  <div class="ot-hw-hint" title="Run OT sequencer (PLAY) so QUANTIZED TRIG queues slice switches cleanly in SLICE trig mode">
-                    OT: PLAY seq · SRC SLIC=ON · LEN=SLICE · LOOP=AUTO · FUNC+▼ SLICE
+                  <div class="ot-hw-hint" title="OT Live Recipe: PLAYS FREE=OFF · SRC SLIC=ON, LEN=SLICE, LOOP=AUTO · Put One-Shot Trig on Step 1 nudged +1/384 (hold Trig 1 + Right Arrow once) · Match Pattern Scale to Q-Trig (16/16 or 64/64) · Exit REC, press PLAY, FUNC+▼ SLICE mode, tap Trigs 2..16 to queue switches!">
+                    OT: 1-SHOT T1 (+1/384) · SCALE=Q-TRIG · PLAY · FUNC+▼ SLICE
                   </div>
                   <div class="ot-footer-status">
                     <span id="otMetaSummary">832 B · DPS1 SMPA V2</span>
@@ -466,6 +466,6 @@
   <script src="js/audio-engine.js?v=2"></script>
   <script src="js/waveform.js?v=2"></script>
   <script src="js/pixel-anim.js?v=2"></script>
-  <script src="js/app.js?v=2"></script>
+  <script src="js/app.js?v=3"></script>
 </body>
 </html>
