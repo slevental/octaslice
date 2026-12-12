@@ -736,7 +736,7 @@
             ctx.fillStyle = pat.lead;
             ctx.fillRect(x0, 0, xl - x0, h);
           }
-          ctx.fillStyle = pat.loop;
+          ctx.fillStyle = s.loopEnabled ? pat.loop : pat.lead;
           const ls = s.loopEnabled ? xl : x0;
           ctx.fillRect(ls, 0, Math.max(2, x1 - ls), h);
           ctx.fillStyle = COL_WHITE;
@@ -1000,14 +1000,23 @@
         ctx.fillStyle = '#2f2f32';
         ctx.fillRect(sx, waveTop, 1, bodyH);
 
-        // Minimal monochrome pixel index [02]
+        // Minimal monochrome pixel index [02] + subtle top rail (solid if looped, dotted if 1-shot)
+        if (loopOn) {
+          ctx.fillStyle = '#48484c';
+          ctx.fillRect(Math.max(sx, lx), waveTop, Math.max(1, ex - Math.max(sx, lx)), 2);
+        } else {
+          ctx.fillStyle = '#333336';
+          for (let rx = sx; rx < ex; rx += 6) {
+            ctx.fillRect(rx, waveTop, 2, 1);
+          }
+        }
         if (ex - sx > 24) {
           ctx.fillStyle = '#151515';
           ctx.fillRect(sx + 3, waveTop + 4, 20, 13);
-          ctx.strokeStyle = '#3c3c3f';
+          ctx.strokeStyle = loopOn ? '#4b4b50' : '#2e2e31';
           ctx.lineWidth = 1;
           ctx.strokeRect(sx + 3.5, waveTop + 4.5, 19, 12);
-          ctx.fillStyle = COL_GRAY_HI;
+          ctx.fillStyle = loopOn ? COL_GRAY_HI : '#6a6a6e';
           ctx.font = 'bold 9px "Silkscreen", ui-monospace, monospace';
           ctx.textAlign = 'center';
           ctx.fillText(String(idx + 1).padStart(2, '0'), sx + 13, waveTop + 14);
@@ -1027,14 +1036,27 @@
         }
       }
 
-      // Active Loop zone (Loop -> End): Crisp white OLED stipple + solid 2px white rails
+      // Active zone:
+      // - LOOP ON: Crisp white OLED stipple + solid 2px white rails
+      // - 1-SHOT (no loop): Subtle diagonal hatch + crisp dashed white rails so 1-SHOT is unmistakable!
       const activeStartX = loopOn ? lx : sx;
-      ctx.fillStyle = pat.loop;
-      ctx.fillRect(activeStartX, waveTop, Math.max(1, ex - activeStartX), bodyH);
-
-      ctx.fillStyle = COL_WHITE;
-      ctx.fillRect(activeStartX, waveTop, Math.max(1, ex - activeStartX), 2);
-      ctx.fillRect(activeStartX, h - 2, Math.max(1, ex - activeStartX), 2);
+      const activeW = Math.max(1, ex - activeStartX);
+      if (loopOn) {
+        ctx.fillStyle = pat.loop;
+        ctx.fillRect(activeStartX, waveTop, activeW, bodyH);
+        ctx.fillStyle = COL_WHITE;
+        ctx.fillRect(activeStartX, waveTop, activeW, 2);
+        ctx.fillRect(activeStartX, h - 2, activeW, 2);
+      } else {
+        ctx.fillStyle = pat.lead;
+        ctx.fillRect(activeStartX, waveTop, activeW, bodyH);
+        ctx.fillStyle = COL_WHITE;
+        for (let rx = activeStartX; rx < ex; rx += 6) {
+          const dw = Math.min(3, ex - rx);
+          ctx.fillRect(rx, waveTop, dw, 2);
+          ctx.fillRect(rx, h - 2, dw, 2);
+        }
+      }
 
       // Inverted OLED text pills inside selected slice
       ctx.font = '400 9px "Silkscreen", ui-monospace, monospace';
@@ -1053,13 +1075,22 @@
       if (ex - activeStartX > 96) {
         const barFrames = this.track.grid ? this.track.grid.barFrames : 81415;
         const loopBars = ((s.end - (loopOn ? s.loop : s.start)) / barFrames).toFixed(1).replace(/\.0$/, '');
-        const txt = loopOn ? `LOOP ${loopBars}B · ${s.quality}%` : `1-SHOT ${loopBars}B`;
+        const txt = loopOn ? `LOOP ${loopBars}B · ${s.quality}%` : `1-SHOT ${loopBars}B · S→E`;
         const boxW = Math.min(ex - activeStartX - 38, Math.max(88, txt.length * 7 + 12));
         if (boxW >= 72) {
           const cx = Math.floor((activeStartX + ex) * 0.5);
-          ctx.fillStyle = COL_WHITE;
-          ctx.fillRect(cx - Math.floor(boxW * 0.5), waveTop + 5, Math.floor(boxW), 14);
-          ctx.fillStyle = COL_BG;
+          if (loopOn) {
+            ctx.fillStyle = COL_WHITE;
+            ctx.fillRect(cx - Math.floor(boxW * 0.5), waveTop + 5, Math.floor(boxW), 14);
+            ctx.fillStyle = COL_BG;
+          } else {
+            ctx.fillStyle = COL_BG;
+            ctx.fillRect(cx - Math.floor(boxW * 0.5), waveTop + 5, Math.floor(boxW), 14);
+            ctx.strokeStyle = COL_WHITE;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(cx - Math.floor(boxW * 0.5) + 0.5, waveTop + 5.5, Math.floor(boxW) - 1, 13);
+            ctx.fillStyle = COL_WHITE;
+          }
           ctx.textAlign = 'center';
           ctx.fillText(txt, cx, waveTop + 15);
         }

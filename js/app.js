@@ -681,7 +681,10 @@
 
     container.innerHTML = '';
     state.tracks.forEach((t, idx) => {
-      const avgQ = Math.round(t.slices.reduce((a, s) => a + (s.quality || 80), 0) / Math.max(1, t.slices.length));
+      const loopedSlices = t.slices.filter((s) => s.loopEnabled !== false);
+      const avgQ = loopedSlices.length
+        ? Math.round(loopedSlices.reduce((a, s) => a + (s.quality || 80), 0) / loopedSlices.length)
+        : 0;
       const card = document.createElement('div');
       card.className = 'track-card' + (t.id === state.activeTrackId ? ' active' : '');
       card.innerHTML = `
@@ -692,8 +695,8 @@
         </div>
         <div class="track-meta">
           <span class="pill">${t.bpm} BPM</span>
-          <span class="pill cyan">${t.slices.length} slices</span>
-          <span class="pill ${avgQ >= 78 ? 'ok' : 'warn'}">${avgQ}% loop</span>
+          <span class="pill cyan">${t.slices.length} slices · ${loopedSlices.length}L</span>
+          <span class="pill ${avgQ >= 78 ? 'ok' : 'warn'}">${loopedSlices.length ? `${avgQ}% loop` : '1-shot'}</span>
           <span class="pill ${t.canKeepOriginalWav ? 'ok' : 'warn'}" title="${t.canKeepOriginalWav ? 'Octatrack native 44.1kHz PCM' : 'Will export as 44.1kHz PCM for Octatrack'}">${t.canKeepOriginalWav ? '44.1k ✓' : '→44.1k'}</span>
         </div>
       `;
@@ -760,8 +763,8 @@
         </div>
         <div class="pad-label">${escapeHtml(toTitleCase(s.label))}</div>
         <div class="pad-foot">
-          <span>${s.loopEnabled ? (leadBars > 0 ? `${leadBars}B + ${loopBars}B` : `LOOP ${loopBars}B`) : `1-SHOT`}</span>
-          <span class="q-dot ${qClass}">${s.quality}%</span>
+          <span>${s.loopEnabled ? (leadBars > 0 ? `${leadBars}B + ${loopBars}B` : `LOOP ${loopBars}B`) : `1-SHOT ${loopBars}B`}</span>
+          <span class="q-dot ${s.loopEnabled ? qClass : 'mid'}">${s.loopEnabled ? `${s.quality}%` : 'S→E'}</span>
         </div>
       `;
 
@@ -791,8 +794,20 @@
     $('inputSliceLabel').value = s.label;
 
     const qBadge = $('sliceQualityBadge');
-    qBadge.textContent = `${s.quality}% LOOP`;
-    qBadge.className = 'quality-badge' + (s.quality >= 80 ? '' : s.quality >= 62 ? ' mid' : ' low');
+    if (s.loopEnabled) {
+      qBadge.textContent = `${s.quality}% LOOP`;
+      qBadge.className = 'quality-badge' + (s.quality >= 80 ? '' : s.quality >= 62 ? ' mid' : ' low');
+    } else {
+      qBadge.textContent = '1-SHOT · S→E';
+      qBadge.className = 'quality-badge mid';
+    }
+    const testSeamBtn = $('btnInspectorAudition');
+    if (testSeamBtn) {
+      testSeamBtn.disabled = !s.loopEnabled;
+      testSeamBtn.title = s.loopEnabled
+        ? 'Jump 1.6s before End to hear the End -> Loop wraparound (L)'
+        : 'Disabled on 1-SHOT slice (enable Loop ON to add a loop point)';
+    }
 
     $('valStartBar').textContent = `B${s.startBar + 1}`;
     $('valStartTime').textContent = formatTimePrecise(s.start / sr);
@@ -903,7 +918,9 @@
           ? `NEXT S${String(info.queuedSliceIndex + 1).padStart(2, '0')}`
           : info.inLoop
           ? `LOOP ×${info.loopCount}`
-          : 'LEAD-IN';
+          : engine.state.loopEnabled
+          ? 'LEAD-IN'
+          : '1-SHOT';
 
         led.className = 'lcd-led ' + (info.exitingLoop || info.queuedSliceIndex >= 0 ? 'queued' : info.inLoop ? 'looping' : 'leadin');
         const slTxt = info.sliceIndex >= 0 ? `S${String(info.sliceIndex + 1).padStart(2, '0')}` : 'FREE';
@@ -1088,12 +1105,21 @@
       const s = getSelectedSlice();
       if (!track || !s) return;
       s.loopEnabled = !s.loopEnabled;
+      if (s.loopEnabled && s.loop <= s.start && track.grid) {
+        const minB = parseInt($('selectMinLoopBars').value, 10) || 4;
+        const targetL = s.end - Math.round(minB * track.grid.barFrames);
+        if (targetL > s.start + 64) {
+          s.loop = OctaSlice.dsp.snapZeroCrossing(track.mono, targetL, 64);
+        }
+      }
+      recomputeSliceMetadata(track, s);
       if (engine.state.playing && engine.state.sliceIndex === state.selectedSliceIndex) {
         engine.updateActiveLoopBounds(s, track);
       }
       waveView.render();
       renderPads();
       renderInspector();
+      renderTrackList();
     });
 
     document.querySelectorAll('[data-nudge]').forEach((btn) => {

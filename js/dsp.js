@@ -844,12 +844,16 @@
 
   /**
    * Evaluate how cleanly a candidate loop [loopBar, loopBar + lenBars) repeats!
-   * Returns score in [0..100] plus breakdown.
+   * Returns a detailed object with `{ score, isLoopable, reason, trend, halfFullDrift, wrapSim, kickPurity, isRising }`
+   * so the slicer can strictly reject buildups, filter sweeps, pre-drop cutouts, sparse intros,
+   * and fade-out outros instead of placing an awkward loop pointer on them.
    */
-  function scoreLoopCandidate(bars, stats, loopBar, lenBars) {
+  function evaluateLoopCandidate(bars, stats, loopBar, lenBars) {
     const N = bars.length;
     const endBar = loopBar + lenBars;
-    if (loopBar < 0 || endBar > N || lenBars < 1) return 0;
+    if (loopBar < 0 || endBar > N || lenBars < 1) {
+      return { score: 0, isLoopable: false, reason: 'invalid', trend: 0, halfFullDrift: 1, wrapSim: 0, kickPurity: 0, isRising: false };
+    }
 
     // 1. Internal stability: compare adjacent bars & halves inside the loop
     let internalSum = 0;
@@ -858,7 +862,6 @@
       internalSum += barSimilarity(bars[i], bars[i + 1]);
       internalCount++;
     }
-    // Also check periodic repetition inside 4/8-bar loops (e.g. bar 0 vs bar 2, bar 0 vs bar 4)
     if (lenBars >= 4) {
       const half = lenBars >> 1;
       for (let i = 0; i < half; i++) {
@@ -868,37 +871,127 @@
     }
     const internalScore = internalCount > 0 ? internalSum / internalCount : 0.85;
 
-    // 2. Seam continuity: when playback jumps from bar[endBar - 1] back to bar[loopBar],
-    // how closely do the tail bar and head bar match in spectral + rhythmic energy?
-    // (Do NOT compare against bar[endBar], because bar[endBar] may be the next musical section!)
+    // 2. Seam continuity: jumping from bar[endBar - 1] back to bar[loopBar]
     const wrapDirect = barSimilarity(bars[endBar - 1], bars[loopBar]);
     const seamScore = lenBars >= 2
       ? 0.65 * wrapDirect + 0.35 * barSimilarity(bars[endBar - 1], bars[loopBar + 1])
       : wrapDirect;
 
-    // 3. Penalize energy drift / sweeps / builds / fade-outs across the loop
+    // 3. Energy & 4-band ramp / buildup / fade-out diagnostics across [loopBar, endBar)
+    const half = Math.max(1, lenBars >> 1);
+    let full1 = 0, full2 = 0, avgFull = 0;
+    for (let i = loopBar; i < loopBar + half; i++) full1 += bars[i].full;
+    for (let i = endBar - half; i < endBar; i++) full2 += bars[i].full;
+    for (let i = loopBar; i < endBar; i++) avgFull += bars[i].full;
+    full1 /= half;
+    full2 /= half;
+    avgFull /= lenBars;
+
+    const halfFullDrift = Math.abs(full2 - full1) / Math.max(full1, full2, 1e-6);
     const startEnergy = bars[loopBar].full;
     const endEnergy = bars[endBar - 1].full;
-    const maxE = Math.max(startEnergy, endEnergy, 1e-6);
-    const driftPenalty = Math.abs(endEnergy - startEnergy) / maxE; // 0 = flat steady groove, 1 = huge ramp
+    const edgeFullDrift = Math.abs(endEnergy - startEnergy) / Math.max(startEnergy, endEnergy, 1e-6);
 
-    // 4. Penalize near-silence loops
-    let avgFull = 0;
-    for (let i = loopBar; i < endBar; i++) avgFull += bars[i].full;
-    avgFull /= lenBars;
-    const silenceFactor = avgFull < stats.medFull * 0.08 ? 0.35 : avgFull < stats.medFull * 0.2 ? 0.72 : 1.0;
+    // Check 4-band perceptual half-drift, edge-drift, and monotonic linear trend (catches brickwall-limited
+    // filter sweeps, snare risers, and fading layers even when total RMS stays nearly flat!)
+    let maxBandHalfDrift = 0;
+    let maxBandEdgeDrift = 0;
+    let maxMonoTrend = 0;
+    let risingSigned = 0;
+    const meanIdx = (lenBars - 1) * 0.5;
 
-    // 5. Kick consistency inside the loop (avoid slicing half-kick / half-breakdown!)
+    for (let k = 0; k < 4; k++) {
+      let h1 = 0, h2 = 0, meanY = 0;
+      for (let i = loopBar; i < loopBar + half; i++) h1 += bars[i].normBands[k];
+      for (let i = endBar - half; i < endBar; i++) h2 += bars[i].normBands[k];
+      for (let i = loopBar; i < endBar; i++) meanY += bars[i].normBands[k];
+      h1 /= half;
+      h2 /= half;
+      meanY /= lenBars;
+
+      const bHalf = Math.abs(h2 - h1);
+      if (bHalf > maxBandHalfDrift) maxBandHalfDrift = bHalf;
+
+      const bEdge = Math.abs(bars[endBar - 1].normBands[k] - bars[loopBar].normBands[k]);
+      if (bEdge > maxBandEdgeDrift) maxBandEdgeDrift = bEdge;
+
+      if (lenBars >= 3) {
+        let num = 0, denX = 0, denY = 0;
+        for (let j = 0; j < lenBars; j++) {
+          const dx = j - meanIdx;
+          const dy = bars[loopBar + j].normBands[k] - meanY;
+          num += dx * dy;
+          denX += dx * dx;
+          denY += dy * dy;
+        }
+        const slope = num / Math.max(1e-6, denX);
+        const totalSpan = slope * (lenBars - 1);
+        const r = Math.abs(num) / Math.max(1e-6, Math.sqrt(denX * denY));
+        const trendMag = Math.abs(totalSpan) * r;
+        if (trendMag > maxMonoTrend) {
+          maxMonoTrend = trendMag;
+          risingSigned = totalSpan;
+        }
+      }
+    }
+
+    // 4. Silence / low-energy tail check
+    const fullRatio = avgFull / Math.max(stats.medFull, 1e-6);
+    const silenceFactor = fullRatio < 0.08 ? 0.30 : fullRatio < 0.18 ? 0.65 : 1.0;
+
+    // 5. Kick consistency inside the loop (never loop half-kick / half-breakdown!)
     let kickBars = 0;
     for (let i = loopBar; i < endBar; i++) if (bars[i].hasKick) kickBars++;
-    const kickPurity = Math.max(kickBars, lenBars - kickBars) / lenBars; // 1.0 = all kick OR all breakdown
+    const kickPurity = Math.max(kickBars, lenBars - kickBars) / lenBars;
+
+    // Combined ramp penalty (energy drift + spectral monotonic sweep)
+    const combinedRamp = Math.min(1.0, Math.max(edgeFullDrift, halfFullDrift * 1.15, maxMonoTrend * 0.95));
 
     const raw =
       (0.46 * seamScore + 0.32 * internalScore + 0.22 * kickPurity) *
-      (1 - 0.35 * driftPenalty) *
+      (1 - 0.42 * combinedRamp) *
       silenceFactor;
 
-    return Math.round(Math.max(15, Math.min(99, raw * 100)));
+    const score = Math.round(Math.max(15, Math.min(99, raw * 100)));
+
+    // Strict musical loopability gate: ONLY enable a Loop pointer when the region genuinely loops cleanly!
+    const strictPure = !!(arguments[4] && arguments[4].strictPure);
+    let reason = 'clean';
+    if (fullRatio < (strictPure ? 0.28 : 0.16)) {
+      reason = 'quiet_tail';
+    } else if (strictPure ? kickPurity < 0.99 : kickPurity < 0.85) {
+      reason = 'mixed_kick';
+    } else if (halfFullDrift > (strictPure ? 0.12 : 0.22)) {
+      reason = full2 > full1 ? 'buildup_ramp' : 'fadeout_decay';
+    } else if (maxMonoTrend > (strictPure ? 0.18 : 0.27) || maxBandHalfDrift > (strictPure ? 0.15 : 0.22)) {
+      reason = risingSigned >= 0 ? 'spectral_buildup' : 'spectral_decay';
+    } else if (wrapDirect < (strictPure ? 0.74 : 0.70) || maxBandEdgeDrift > (strictPure ? 0.28 : 0.38)) {
+      reason = 'seam_jump';
+    } else if (score < (strictPure ? 76 : 66)) {
+      reason = 'unstable';
+    }
+
+    const isLoopable = reason === 'clean';
+    const isRising = reason === 'buildup_ramp' || reason === 'spectral_buildup' || (risingSigned > 0.20 && full2 >= full1 * 0.95);
+
+    return {
+      score,
+      isLoopable,
+      reason,
+      trend: maxMonoTrend,
+      halfFullDrift,
+      wrapSim: wrapDirect,
+      kickPurity,
+      isRising,
+    };
+  }
+
+  /**
+   * Evaluate how cleanly a candidate loop [loopBar, loopBar + lenBars) repeats!
+   * Returns score in [15..99].
+   */
+  function scoreLoopCandidate(bars, stats, loopBar, lenBars) {
+    return evaluateLoopCandidate(bars, stats, loopBar, lenBars).score;
   }
 
   /**
@@ -947,26 +1040,27 @@
   /**
    * Auto-label a slice musically from its position and spectral/kick characteristics.
    */
-  function classifySliceLabel(bars, stats, startBar, loopBar, endBar, sliceIdx, totalSlices) {
+  function classifySliceLabel(bars, stats, startBar, loopBar, endBar, sliceIdx, totalSlices, loopMeta) {
     const totalBars = bars.length;
-    const loopBars = bars.slice(loopBar, endBar);
-    if (!loopBars.length) return `SLICE ${sliceIdx + 1}`;
+    const isOneShot = loopMeta && loopMeta.loopEnabled === false;
+    const refBars = isOneShot ? bars.slice(startBar, endBar) : bars.slice(loopBar, endBar);
+    if (!refBars.length) return `SLICE ${sliceIdx + 1}`;
 
     let avgFull = 0, avgSub = 0, avgHigh = 0, kickFrac = 0;
-    for (const b of loopBars) {
+    for (const b of refBars) {
       avgFull += b.full;
       avgSub += b.sub;
       avgHigh += b.high;
       if (b.hasKick) kickFrac++;
     }
-    avgFull /= loopBars.length;
-    avgSub /= loopBars.length;
-    avgHigh /= loopBars.length;
-    kickFrac /= loopBars.length;
+    avgFull /= refBars.length;
+    avgSub /= refBars.length;
+    avgHigh /= refBars.length;
+    kickFrac /= refBars.length;
 
     // Check lead-in characteristics (e.g., kickless build leading into a kick drop!)
     let leadHasKick = null;
-    if (loopBar > startBar) {
+    if (!isOneShot && loopBar > startBar) {
       const leadBars = bars.slice(startBar, loopBar);
       const lk = leadBars.filter((b) => b.hasKick).length / leadBars.length;
       leadHasKick = lk >= 0.5;
@@ -975,14 +1069,20 @@
     if (sliceIdx === 0 && startBar < Math.max(8, totalBars * 0.14)) {
       return kickFrac >= 0.5 ? 'INTRO GROOVE' : 'INTRO';
     }
-    if (sliceIdx === totalSlices - 1 && endBar > totalBars * 0.85 && avgFull < stats.p75Full * 0.92) {
+    if (sliceIdx === totalSlices - 1 && endBar > totalBars * 0.85 && (avgFull < stats.p75Full * 0.92 || isOneShot)) {
       return 'OUTRO';
+    }
+    if (isOneShot && loopMeta.isRising) {
+      return 'BUILDUP';
     }
     if (leadHasKick === false && kickFrac >= 0.65) {
       return 'BUILD -> DROP';
     }
     if (kickFrac < 0.35) {
       return avgFull > stats.medFull * 0.72 ? 'BREAK / TENSION' : 'BREAKDOWN';
+    }
+    if (isOneShot && loopMeta.loopReason === 'mixed_kick') {
+      return 'TRANSITION';
     }
     if (avgFull >= stats.p75Full * 0.96 && avgHigh >= stats.medHigh * 1.05) {
       return 'PEAK GROOVE';
@@ -1104,15 +1204,17 @@
     const novelty = computeStructuralNovelty(bars);
     const sensNorm = sensitivity / 100; // 0.05 .. 1.0
     const isContiguous = strategy !== 'loops';
+    const isDense = strategy === 'dense' || strategy === 'dense_pure';
+    const strictPure = strategy === 'dense_pure';
 
     // Map sensitivity to novelty threshold (works with robust peak-normalized novelty)
     const novThreshold = Math.max(0.08, 0.54 * Math.pow(1 - sensNorm, 1.35) + 0.08);
 
     // Minimum section spacing respects musical powers-of-two multiples of minLoopBars
     // (never odd/6-bar spacing like 5 or 6 that forces boundaries off 4/8-bar DJ phrases!)
-    const baseMinSpacing = strategy === 'dense'
-      ? minLoopBars
-      : (minLoopBars <= 4 && sensNorm < 0.65 ? minLoopBars * 2 : minLoopBars);
+    const baseMinSpacing = (minLoopBars <= 4 && sensNorm < 0.65)
+      ? minLoopBars * 2
+      : minLoopBars;
 
     const maxAllowedSlices = targetSliceCount > 0
       ? Math.min(64, Math.max(2, targetSliceCount))
@@ -1145,10 +1247,11 @@
     boundaries.sort((a, b) => a - b);
 
     // Subdivide largest spans when user explicitly requested a targetSlices count or Dense mode
-    const shouldSubdivide = targetSliceCount > 0 || strategy === 'dense';
+    const shouldSubdivide = targetSliceCount > 0 || isDense;
+    const densePhraseBars = Math.max(minLoopBars * 2, 8);
     const desiredMinCount = targetSliceCount > 0
       ? Math.min(maxAllowedSlices, targetSliceCount)
-      : Math.min(32, Math.max(4, Math.floor(N / Math.max(4, minLoopBars))));
+      : Math.min(48, Math.max(8, Math.floor(N / densePhraseBars)));
 
     if (shouldSubdivide) {
       let guard = 0;
@@ -1182,7 +1285,9 @@
       }
     }
 
-    // Helper: pick best tail loop length [endBar - lenB, endBar] for a contiguous section [startBar, endBar]
+    // Helper: pick best tail loop length [endBar - lenB, endBar] for a contiguous section [startBar, endBar].
+    // Strictly checks musical loopability (rejects buildups, filter sweeps, pre-drop cutouts, and fade-outs!)
+    // so only genuinely clean repeating loops receive a Loop pointer; others remain clean Start -> End 1-SHOTs!
     function chooseTailLoop(secStart, secEnd) {
       const secLen = secEnd - secStart;
       const effectiveMin = Math.min(minLoopBars, Math.max(1, secLen));
@@ -1201,26 +1306,41 @@
       }
 
       let bestLen = choices[0];
-      let bestScore = -1;
+      let bestEval = null;
+      let bestRank = -1;
+      const evalOpts = strictPure ? { strictPure: true } : null;
       for (const lenB of choices) {
         const lb = secEnd - lenB;
-        let sc = scoreLoopCandidate(bars, stats, lb, lenB);
-        // Gentle preference for 8B / 4B hypnotic loops when seam scores are close
-        if (lenB >= 8) sc += 2.0;
-        else if (lenB >= 4) sc += 1.0;
-        if (sc > bestScore) {
-          bestScore = sc;
+        const ev = evaluateLoopCandidate(bars, stats, lb, lenB, evalOpts);
+        // Strongly prioritize candidates that pass the clean-loopability gate over ramps/buildups!
+        let rank = ev.score + (ev.isLoopable ? 100 : 0);
+        // Gentle preference for 8B / 4B hypnotic loops when both are cleanly loopable
+        if (ev.isLoopable) {
+          if (lenB >= 8) rank += 2.0;
+          else if (lenB >= 4) rank += 1.0;
+        }
+        if (rank > bestRank) {
+          bestRank = rank;
           bestLen = lenB;
+          bestEval = ev;
         }
       }
       const loopBar = Math.max(secStart, secEnd - bestLen);
-      const quality = scoreLoopCandidate(bars, stats, loopBar, secEnd - loopBar);
-      return { loopBar, endBar: secEnd, quality };
+      const finalEval = bestEval || evaluateLoopCandidate(bars, stats, loopBar, secEnd - loopBar, evalOpts);
+      return {
+        loopBar,
+        endBar: secEnd,
+        quality: finalEval.score,
+        loopEnabled: finalEval.isLoopable,
+        loopReason: finalEval.reason,
+        isRising: finalEval.isRising,
+      };
     }
 
     // 2. Smart Pre-Build Boundary Pullback (for Contiguous 100% mode):
-    // ONLY pull back a boundary when the tail immediately before `curB` is genuinely unstable
-    // (like a rising snare build / filter sweep into a drop) — never pull off a clean steady cut!
+    // Pull back a boundary when the tail immediately before `curB` is a buildup, filter sweep,
+    // or pre-drop cutout fill so that transition becomes the Lead-In of the NEXT slice instead of
+    // wrecking the previous slice's loop!
     if (isContiguous && boundaries.length > 1) {
       for (let i = 1; i < boundaries.length; i++) {
         const prevStart = boundaries[i - 1];
@@ -1228,26 +1348,27 @@
         const nextEnd = i + 1 < boundaries.length ? boundaries[i + 1] : N;
         const curTail = chooseTailLoop(prevStart, curB);
 
-        // Check if the final 4 bars before curB have strong energy ramp/instability (a riser/build!)
         const tailCheckStart = Math.max(prevStart, curB - 4);
         const eStart = bars[tailCheckStart].full;
         const eEnd = bars[Math.max(0, curB - 1)].full;
         const tailRamp = Math.abs(eEnd - eStart) / Math.max(eStart, eEnd, 1e-6);
-        const isUnstableBuild = curTail.quality < 78 || tailRamp > 0.24;
+        const isUnstableBuild = !curTail.loopEnabled || curTail.quality < 78 || tailRamp > 0.24;
 
         if (isUnstableBuild) {
           let bestB = curB;
           let bestGain = 0;
-          const pullShifts = minLoopBars >= 4 ? [4] : [4, 2];
+          // When current tail is completely unloopable (e.g. a 2-bar pre-drop cutout fill!), also test 2-bar pullback
+          const pullShifts = (!curTail.loopEnabled || minLoopBars < 4) ? [4, 2] : [4];
           for (const shift of pullShifts) {
             const candB = curB - shift;
             if (candB - prevStart < minLoopBars) continue;
             if (nextEnd - candB < minLoopBars) continue;
-            // Don't pull back across a kick-on / kick-off transition (keep breakdown/kick starts razor-exact!)
-            if (bars[candB].hasKick !== bars[curB - 1].hasKick) continue;
+            // Don't pull back across a clean steady breakdown-to-kick boundary unless tail itself is mixed/unloopable
+            if (curTail.loopEnabled && bars[candB].hasKick !== bars[curB - 1].hasKick) continue;
             const pulledTail = chooseTailLoop(prevStart, candB);
-            const gain = pulledTail.quality - curTail.quality;
-            if (gain >= 8 && gain > bestGain) {
+            const becomesClean = !curTail.loopEnabled && pulledTail.loopEnabled;
+            const gain = (pulledTail.quality - curTail.quality) + (becomesClean ? 20 : 0);
+            if ((becomesClean || gain >= 8) && gain > bestGain) {
               bestGain = gain;
               bestB = candB;
             }
@@ -1265,7 +1386,7 @@
       ? 1.01
       : Math.min(0.975, 0.84 + sensNorm * 0.125);
 
-    if (isContiguous && distinctMode === 'adjacent' && boundaries.length > 1) {
+    if (isContiguous && !isDense && distinctMode === 'adjacent' && boundaries.length > 1) {
       let merged = true;
       while (merged && boundaries.length > 1) {
         merged = false;
@@ -1303,14 +1424,18 @@
 
       if (isContiguous) {
         // 100% Contiguous: Start = secStart (exact boundary), End = secEnd (exact next boundary!),
-        // Loop = best musical tail loop [loopBar, secEnd]. Slice can naturally be long!
+        // Loop = best musical tail loop [loopBar, secEnd] ONLY if it genuinely loops cleanly!
+        // Otherwise loopEnabled = false (clean Start -> End 1-SHOT, no loop pointer in .ot!).
         const tail = chooseTailLoop(secStart, secEnd);
-        const profile = meanLoopProfile(bars, tail.loopBar, tail.endBar);
+        const profile = meanLoopProfile(bars, tail.loopEnabled ? tail.loopBar : secStart, tail.endBar);
         rawSlices.push({
           startBar: secStart,
-          loopBar: tail.loopBar,
+          loopBar: tail.loopEnabled ? tail.loopBar : secStart,
           endBar: secEnd,
           quality: tail.quality,
+          loopEnabled: tail.loopEnabled,
+          loopReason: tail.loopReason,
+          isRising: tail.isRising,
           profile,
           isLast: sIdx === boundaries.length - 1,
         });
@@ -1335,31 +1460,41 @@
 
         let bestLoopBar = secStart;
         let bestLoopLen = loopChoices[0];
-        let bestScore = -1;
+        let bestEval = null;
+        let bestRank = -1;
 
         for (const lenB of loopChoices) {
           if (lenB > secLen) continue;
           const step = secLen >= 8 ? 2 : 1;
           for (let lb = secStart; lb <= secEnd - lenB; lb += step) {
-            let sc = scoreLoopCandidate(bars, stats, lb, lenB);
-            if (lenB >= 8) sc += 1.8;
-            else if (lenB >= 4) sc += 1.0;
-            if (sc > bestScore) {
-              bestScore = sc;
+            const ev = evaluateLoopCandidate(bars, stats, lb, lenB);
+            let rank = ev.score + (ev.isLoopable ? 100 : 0);
+            if (ev.isLoopable) {
+              if (lenB >= 8) rank += 1.8;
+              else if (lenB >= 4) rank += 1.0;
+            }
+            if (rank > bestRank) {
+              bestRank = rank;
               bestLoopBar = lb;
               bestLoopLen = lenB;
+              bestEval = ev;
             }
           }
         }
 
         const sliceEndBar = Math.min(N, bestLoopBar + bestLoopLen);
-        const quality = scoreLoopCandidate(bars, stats, bestLoopBar, sliceEndBar - bestLoopBar);
+        const ev = bestEval || evaluateLoopCandidate(bars, stats, bestLoopBar, sliceEndBar - bestLoopBar);
+        // In Pure Loops mode, skip sections that have NO clean loop at all (e.g., pure buildup / silent outro!)
+        if (!ev.isLoopable && rawSlices.length > 0) continue;
         const profile = meanLoopProfile(bars, bestLoopBar, sliceEndBar);
         rawSlices.push({
           startBar: bestLoopBar,
           loopBar: bestLoopBar,
           endBar: sliceEndBar,
-          quality,
+          quality: ev.score,
+          loopEnabled: ev.isLoopable,
+          loopReason: ev.reason,
+          isRising: ev.isRising,
           profile,
           isLast: sIdx === boundaries.length - 1,
         });
@@ -1431,17 +1566,18 @@
           if (loopFrame >= endFrame - 64) loopFrame = startFrame;
         }
 
-        const label = classifySliceLabel(bars, stats, k.startBar, k.loopBar, k.endBar, i, kept.length);
+        const label = classifySliceLabel(bars, stats, k.startBar, k.loopBar, k.endBar, i, kept.length, k);
         slices.push({
           id: uid(),
           label,
           start: startFrame,
-          loop: loopFrame,
+          loop: k.loopEnabled !== false ? loopFrame : startFrame,
           end: endFrame,
-          loopEnabled: true,
+          loopEnabled: k.loopEnabled !== false,
+          loopReason: k.loopReason || 'clean',
           quality: k.quality,
           startBar: k.startBar,
-          loopBar: k.loopBar,
+          loopBar: k.loopEnabled !== false ? k.loopBar : k.startBar,
           endBar: k.endBar,
         });
       }
@@ -1465,17 +1601,18 @@
           if (endFrame <= loopFrame + 64) endFrame = Math.min(totalFrames, rawEndFrame);
         }
 
-        const label = classifySliceLabel(bars, stats, k.startBar, k.loopBar, k.endBar, i, kept.length);
+        const label = classifySliceLabel(bars, stats, k.startBar, k.loopBar, k.endBar, i, kept.length, k);
         slices.push({
           id: uid(),
           label,
           start: startFrame,
-          loop: loopFrame,
+          loop: k.loopEnabled !== false ? loopFrame : startFrame,
           end: endFrame,
-          loopEnabled: true,
+          loopEnabled: k.loopEnabled !== false,
+          loopReason: k.loopReason || 'clean',
           quality: k.quality,
           startBar: k.startBar,
-          loopBar: k.loopBar,
+          loopBar: k.loopEnabled !== false ? k.loopBar : k.startBar,
           endBar: k.endBar,
         });
       }
