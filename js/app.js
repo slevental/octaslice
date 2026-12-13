@@ -905,9 +905,11 @@
       btn.classList.toggle('active', btn.getAttribute('data-ot-queue') === activePreset);
     });
 
-    // Live 832-byte .ot verification readout
+    // Live 832-byte .ot verification readout (including exact OT tempo & bar length metadata!)
     const ot = buildTrackOt(track);
-    $('otMetaSummary').textContent = `832 B binary · ${ot.sliceCount} slices · ${track.bpm} BPM`;
+    const otBpm = (ot.tempoField / 24).toFixed(1).replace(/\.0$/, '');
+    const otBars = (ot.trimLenField / 100).toFixed(2).replace(/\.00$/, '');
+    $('otMetaSummary').textContent = `832B · ${ot.sliceCount} SL · ${otBpm} BPM · ${otBars}B`;
     $('otChecksumBadge').textContent = `CHK ${ot.checksumHex} ✓`;
   }
 

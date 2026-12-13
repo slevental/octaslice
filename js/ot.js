@@ -35,18 +35,6 @@
     PINGPONG: 2,
   };
 
-  const QUANTIZE_OPTIONS = [
-    { value: 0xFF, label: 'Direct (Off)' },
-    { value: 0x00, label: 'Pattern Len' },
-    { value: 0x01, label: '1 Step' },
-    { value: 0x02, label: '2 Steps' },
-    { value: 0x04, label: '4 Steps (1 Beat)' },
-    { value: 0x06, label: '6 Steps' },
-    { value: 0x08, label: '8 Steps (1/2 Bar)' },
-    { value: 0x0C, label: '12 Steps' },
-    { value: 0x08 + 8, label: '16 Steps (1 Bar)', code: 0x08 }, // fixed below
-  ];
-
   // Authentic Elektron Octatrack Trig Quantize byte encoding
   const TRIG_QUANTIZE_TABLE = [
     { byte: 0xFF, steps: 0, short: 'DIRECT', label: 'Direct (Off)' },
@@ -137,17 +125,19 @@
     const trimEnd = Math.max(trimStart + 1, Math.min(totalFrames, Math.floor(opts.trimEnd || totalFrames)));
     const globalLoopPoint = Math.max(trimStart, Math.min(trimEnd - 1, Math.floor(opts.loopPoint != null ? opts.loopPoint : trimStart)));
 
-    // Tempo stored as BPM * 24 (MIDI PPQN integer ticks)
+    // Tempo stored as exact BPM * 24 (MIDI PPQN integer ticks; 1/24 BPM precision)
     const tempoField = Math.round(bpm * 24);
+    const effectiveBpm = tempoField / 24;
 
-    // Bars scaled by 100 (1 bar = 100, rounded to closest 0.25 bar = 25)
+    // Bars scaled by 100 (1 bar = 100, exact 0.01-bar fixed-point so Octatrack's
+    // trim_len / (trimEnd - trimStart) ratio matches `tempoField` without quarter-bar rounding drift!)
     const trimFrames = trimEnd - trimStart;
-    const trimBarsExact = (bpm * trimFrames) / (sampleRate * 60 * 4);
-    const trimLenField = Math.max(25, Math.round(trimBarsExact * 4) * 25);
+    const trimBarsExact = (effectiveBpm * trimFrames) / (sampleRate * 60 * 4);
+    const trimLenField = Math.max(25, Math.round(trimBarsExact * 100));
 
     const loopFrames = trimEnd - globalLoopPoint;
-    const loopBarsExact = (bpm * loopFrames) / (sampleRate * 60 * 4);
-    const loopLenField = Math.max(25, Math.round(loopBarsExact * 4) * 25);
+    const loopBarsExact = (effectiveBpm * loopFrames) / (sampleRate * 60 * 4);
+    const loopLenField = Math.max(25, Math.round(loopBarsExact * 100));
 
     const buf = new ArrayBuffer(OT_FILE_SIZE);
     const bytes = new Uint8Array(buf);

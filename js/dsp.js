@@ -954,20 +954,22 @@
 
     const score = Math.round(Math.max(15, Math.min(99, raw * 100)));
 
-    // Strict musical loopability gate: ONLY enable a Loop pointer when the region genuinely loops cleanly!
+    // Strict perfect-loop gate for L -> E: ONLY place a Loop pointer when [loopBar, endBar)
+    // is a rock-solid, click-free, non-ramping loop! Non-perfect intros/buildups/transitions
+    // belong in S -> L (Lead-In), never inside L -> E!
     const strictPure = !!(arguments[4] && arguments[4].strictPure);
     let reason = 'clean';
-    if (fullRatio < (strictPure ? 0.28 : 0.16)) {
+    if (fullRatio < (strictPure ? 0.28 : 0.18)) {
       reason = 'quiet_tail';
-    } else if (strictPure ? kickPurity < 0.99 : kickPurity < 0.85) {
+    } else if (strictPure ? kickPurity < 0.99 : kickPurity < 0.90) {
       reason = 'mixed_kick';
-    } else if (halfFullDrift > (strictPure ? 0.12 : 0.22)) {
+    } else if (halfFullDrift > (strictPure ? 0.12 : 0.16)) {
       reason = full2 > full1 ? 'buildup_ramp' : 'fadeout_decay';
-    } else if (maxMonoTrend > (strictPure ? 0.18 : 0.27) || maxBandHalfDrift > (strictPure ? 0.15 : 0.22)) {
+    } else if (maxMonoTrend > (strictPure ? 0.18 : 0.22) || maxBandHalfDrift > (strictPure ? 0.15 : 0.18)) {
       reason = risingSigned >= 0 ? 'spectral_buildup' : 'spectral_decay';
-    } else if (wrapDirect < (strictPure ? 0.74 : 0.70) || maxBandEdgeDrift > (strictPure ? 0.28 : 0.38)) {
+    } else if (wrapDirect < (strictPure ? 0.75 : 0.73) || maxBandEdgeDrift > (strictPure ? 0.26 : 0.30)) {
       reason = 'seam_jump';
-    } else if (score < (strictPure ? 76 : 66)) {
+    } else if (score < (strictPure ? 78 : 72)) {
       reason = 'unstable';
     }
 
@@ -1067,6 +1069,7 @@
     }
 
     if (sliceIdx === 0 && startBar < Math.max(8, totalBars * 0.14)) {
+      if (leadHasKick === false && kickFrac >= 0.65) return 'INTRO -> GROOVE';
       return kickFrac >= 0.5 ? 'INTRO GROOVE' : 'INTRO';
     }
     if (sliceIdx === totalSlices - 1 && endBar > totalBars * 0.85 && (avgFull < stats.p75Full * 0.92 || isOneShot)) {
@@ -1357,8 +1360,9 @@
         if (isUnstableBuild) {
           let bestB = curB;
           let bestGain = 0;
-          // When current tail is completely unloopable (e.g. a 2-bar pre-drop cutout fill!), also test 2-bar pullback
-          const pullShifts = (!curTail.loopEnabled || minLoopBars < 4) ? [4, 2] : [4];
+          // When current tail is unloopable (e.g. a 2-4 bar pre-drop cutout or riser!), pull back so
+          // the transition moves into the next slice's S -> L Lead-In and this slice ends on a perfect L -> E loop!
+          const pullShifts = !curTail.loopEnabled ? [4, 2, 8] : (minLoopBars < 4 ? [4, 2] : [4]);
           for (const shift of pullShifts) {
             const candB = curB - shift;
             if (candB - prevStart < minLoopBars) continue;
@@ -1501,10 +1505,64 @@
       }
     }
 
+    // 4B. Full-Slice Lead-In Folding (Contiguous 100% modes):
+    // In Octatrack, an S -> E (1-SHOT) slice stops dead at End instead of advancing to the next slice,
+    // whereas S -> L -> E plays any non-perfect Intro / Buildup / Transition ONCE (S -> L) and then
+    // seamlessly enters and traps in a PERFECT L -> E loop!
+    // Therefore:
+    //   - Fold every non-final unloopable section forward into the next loopable slice's S -> L Lead-In!
+    //   - Collapse any consecutive trailing unloopable fade-out bars at the very end of the WAV into
+    //     ONE single clean final OUTRO (1-SHOT S -> E) so 100% of the track is covered with zero dead stops mid-track!
+    let foldedSlices = rawSlices;
+    if (isContiguous && distinctMode !== 'unique' && rawSlices.length > 1) {
+      const merged = [];
+      let pendingStartBar = null;
+
+      for (let i = 0; i < rawSlices.length; i++) {
+        const cur = rawSlices[i];
+        const hasLoopableAhead = rawSlices.slice(i + 1).some((x) => x.loopEnabled);
+
+        if (!cur.loopEnabled && hasLoopableAhead) {
+          // Carry this unloopable Intro / Buildup / Sweep forward into the next loopable slice's S -> L Lead-In!
+          if (pendingStartBar === null) pendingStartBar = cur.startBar;
+          continue;
+        }
+
+        if (cur.loopEnabled) {
+          const startBar = pendingStartBar !== null ? pendingStartBar : cur.startBar;
+          pendingStartBar = null;
+          merged.push({
+            ...cur,
+            startBar,
+          });
+        } else {
+          // Trailing unloopable tail at the very end of the track (fade-out / silence OUTRO):
+          // Merge all remaining trailing unloopable bars into ONE clean final 1-SHOT OUTRO!
+          const outroStart = pendingStartBar !== null ? pendingStartBar : cur.startBar;
+          pendingStartBar = null;
+          const outroEnd = rawSlices[rawSlices.length - 1].endBar;
+          merged.push({
+            ...cur,
+            startBar: outroStart,
+            loopBar: outroStart,
+            endBar: outroEnd,
+            loopEnabled: false,
+            isLast: true,
+          });
+          break;
+        }
+      }
+
+      if (merged.length > 0) {
+        merged[merged.length - 1].isLast = true;
+        foldedSlices = merged;
+      }
+    }
+
     // Apply Deduplication for 'unique' (global) or non-contiguous 'adjacent'
     const kept = [];
-    for (let i = 0; i < rawSlices.length; i++) {
-      const cand = rawSlices[i];
+    for (let i = 0; i < foldedSlices.length; i++) {
+      const cand = foldedSlices[i];
       if (kept.length === 0 || distinctMode === 'off' || (isContiguous && distinctMode === 'adjacent')) {
         kept.push(cand);
         continue;
